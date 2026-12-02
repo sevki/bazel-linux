@@ -3160,6 +3160,7 @@ def kbuild_net_vmw_vsock_bae65ac6():
             "include/net/sock_reuseport.h",
             "include/net/strparser.h",
             "include/net/tcp.h",
+            "include/net/tcp_ao.h",
             "include/net/tcp_states.h",
             "include/net/timewait_sock.h",
             "include/net/vsock_addr.h",
