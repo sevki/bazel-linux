@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 /*
- * Copyright (C) 2012-2014, 2018-2024 Intel Corporation
+ * Copyright (C) 2012-2014, 2018-2024, 2026 Intel Corporation
  * Copyright (C) 2013-2015 Intel Mobile Communications GmbH
  * Copyright (C) 2016-2017 Intel Deutschland GmbH
  */
@@ -1441,6 +1441,8 @@ static int iwl_mvm_vendor_validate_aes_vector(struct nlattr **tb)
 	     nla_len(tb[IWL_VENDOR_FIPS_TEST_VECTOR_HW_KEY]) !=
 	     FIPS_KEY_LEN_256))
 		return -EINVAL;
+	if (tb[IWL_VENDOR_FIPS_TEST_VECTOR_HW_NONCE])
+		return -EINVAL;
 
 	return 0;
 }
@@ -1645,7 +1647,7 @@ static int iwl_mvm_vendor_add_pasn_sta(struct wiphy *wiphy,
 				       struct wireless_dev *wdev,
 				       const void *data, int data_len)
 {
-	struct nlattr **tb;
+	struct nlattr **tb __free(kfree) = NULL;
 	struct ieee80211_hw *hw = wiphy_to_ieee80211_hw(wiphy);
 	struct iwl_mvm *mvm = IWL_MAC80211_GET_MVM(hw);
 	struct ieee80211_vif *vif = wdev_to_ieee80211_vif(wdev);
@@ -1707,7 +1709,7 @@ static int iwl_mvm_vendor_remove_pasn_sta(struct wiphy *wiphy,
 					  struct wireless_dev *wdev,
 					  const void *data, int data_len)
 {
-	struct nlattr **tb;
+	struct nlattr **tb __free(kfree) = NULL;
 	struct ieee80211_hw *hw = wiphy_to_ieee80211_hw(wiphy);
 	struct iwl_mvm *mvm = IWL_MAC80211_GET_MVM(hw);
 	struct ieee80211_vif *vif = wdev_to_ieee80211_vif(wdev);
