@@ -4672,6 +4672,7 @@ def kbuild_drivers_input_717fac09():
             "include/linux/mount.h",
             "include/linux/mutex.h",
             "include/linux/nodemask.h",
+            "include/linux/nospec.h",
             "include/linux/notifier.h",
             "include/linux/numa.h",
             "include/linux/objtool.h",
