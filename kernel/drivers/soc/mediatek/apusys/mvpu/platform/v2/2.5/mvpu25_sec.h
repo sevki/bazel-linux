@@ -7,6 +7,8 @@
 #include <linux/dma-heap.h>
 #include <uapi/linux/dma-heap.h>
 #include <linux/dma-direction.h>
+#include <linux/kref.h>
+#include <linux/list.h>
 #include <linux/scatterlist.h>
 
 #ifndef MVPU_SECURITY
@@ -95,22 +97,37 @@ static uint32_t sess_oldest;
 // HASH
 static struct mvpu_hash_pool *hash_pool[MAX_SAVE_SESSION];
 
+struct mvpu_pool_buf {
+	struct kref ref;
+	struct dma_heap *dma_heap;
+	struct dma_buf *dma_buf;
+	struct dma_buf_attachment *attach;
+	struct sg_table *sgt;
+};
+
+struct mvpu_cmd_pool_ref {
+	struct list_head node;
+	void *cmd;
+	struct mvpu_pool_buf *pbuf;
+};
+
 struct mvpu_hash_pool {
 	uint32_t buf_num[MAX_SAVE_HASH];
 	uint32_t rp_num[MAX_SAVE_HASH];
 	uint32_t hash_list[MAX_SAVE_HASH];
 	uint32_t hash_oldest;
 
-	struct dma_heap *dma_heap[MAX_SAVE_HASH];
-	struct dma_buf *hash_dma_buf[MAX_SAVE_HASH];
-	struct dma_buf_attachment *attach[MAX_SAVE_HASH];
-	struct sg_table *sgt[MAX_SAVE_HASH];
+	struct mvpu_pool_buf *pbuf[MAX_SAVE_HASH];
+	struct list_head cmd_refs;
 
 	uint32_t hash_base_iova[MAX_SAVE_HASH];
 	uint64_t hash_base_kva[MAX_SAVE_HASH];
 	uint32_t hash_pool_size[MAX_SAVE_HASH];
+	uint32_t buf_cmd_kreg[MAX_SAVE_HASH];
 
 	uint32_t *sec_chk_addr[MAX_SAVE_HASH];
+	uint32_t *sec_buf_size[MAX_SAVE_HASH];
+	uint32_t *sec_buf_attr[MAX_SAVE_HASH];
 
 #ifdef FULL_RP_INFO
 	uint32_t *target_buf_old_base[MAX_SAVE_HASH];
@@ -176,7 +193,7 @@ void mvpu25_get_ker_info(uint32_t hash, uint32_t *ker_bin_offset, uint32_t *ker_
 void mvpu25_set_ker_iova(uint32_t ker_bin_offset, uint32_t ker_bin_num, uint32_t *ker_bin_each_iova);
 
 // buf map
-void mvpu25_map_base_buf_id(uint32_t buf_num,
+int mvpu25_map_base_buf_id(uint32_t buf_num,
 					uint32_t *sec_chk_addr,
 					uint32_t *mem_is_kernel,
 					uint32_t rp_num,
@@ -200,6 +217,8 @@ uint32_t mvpu25_get_avail_hash_id(uint32_t session_id);
 
 void mvpu25_clear_hash(uint32_t session_id, uint32_t hash_id);
 void mvpu25_free_all_hash(uint32_t session_id);
+int mvpu25_pin_cmd_pool(void *cmd, u32 session_id, u32 hash_id);
+void mvpu25_release_cmd_pools(void *session, void *cmd);
 
 int mvpu25_update_hash_pool(void *session,
 							bool algo_in_img,
@@ -208,6 +227,8 @@ int mvpu25_update_hash_pool(void *session,
 							uint32_t batch_name_hash,
 							uint32_t buf_num,
 							void *kreg_kva,
+							uint32_t kreg_size,
+							uint32_t buf_cmd_kreg,
 							uint32_t *sec_chk_addr,
 							uint32_t *sec_buf_size,
 							uint32_t *sec_buf_attr);
@@ -215,6 +236,7 @@ int mvpu25_update_hash_pool(void *session,
 #ifdef FULL_RP_INFO
 int mvpu25_save_hash_info(uint32_t session_id,
 						uint32_t hash_id,
+						bool algo_in_pool,
 						uint32_t buf_num,
 						uint32_t rp_num,
 						uint32_t *sec_chk_addr,
@@ -237,9 +259,14 @@ bool mvpu25_get_hash_info(void *session,
 						uint32_t *hash_id,
 						uint32_t buf_num);
 
+bool mvpu25_match_hash_pool(u32 session_id, u32 hash_id, u32 buf_num,
+			    u32 buf_cmd_kreg, u32 *sec_chk_addr,
+			    u32 *sec_buf_size, u32 *sec_buf_attr);
+
 int mvpu25_replace_img_knl(void *session,
 					uint32_t buf_num,
 					uint32_t *sec_chk_addr,
+					uint32_t *sec_buf_size,
 					uint32_t *sec_buf_attr,
 					uint32_t rp_num,
 					uint32_t *target_buf_old_map,
@@ -276,6 +303,7 @@ int mvpu25_update_new_base_addr(bool algo_in_img,
 
 int mvpu25_replace_mem(uint32_t session_id,
 					uint32_t hash_id,
+					uint32_t *sec_buf_size,
 					uint32_t *mem_is_kernel,
 					bool algo_in_pool,
 					uint32_t *rp_skip_buf,
@@ -286,7 +314,8 @@ int mvpu25_replace_mem(uint32_t session_id,
 					uint32_t *target_buf_new_map,
 					uint32_t *target_buf_new_base,
 					uint32_t *target_buf_new_offset,
-					void *kreg_kva);
+					void *kreg_kva,
+					uint32_t kreg_size);
 
 int mvpu25_replace_kerarg(void *session,
 					uint32_t session_id,
@@ -304,7 +333,7 @@ int mvpu25_replace_kerarg(void *session,
 					uint32_t *primem_dst_offset,
 					uint32_t *primem_size);
 
-void mvpu25_get_pool_kreg_iova(uint32_t *kreg_iova_pool,
+int mvpu25_get_pool_kreg_iova(uint32_t *kreg_iova_pool,
 						uint32_t session_id,
 						uint32_t hash_id,
 						uint32_t buf_cmd_kreg);
@@ -332,6 +361,7 @@ int mvpu25_check_batch_flow(void *session,
 						void *cmd,
 						uint32_t sec_level,
 						uint32_t *kreg_kva,
+						u32 kreg_size,
 						uint32_t knl_num);
 
 int mvpu25_load_img(struct device *dev);
