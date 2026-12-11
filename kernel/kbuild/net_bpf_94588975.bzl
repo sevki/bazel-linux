@@ -776,6 +776,7 @@ def kbuild_net_bpf_94588975():
             "include/net/sock.h",
             "include/net/sock_reuseport.h",
             "include/net/tcp.h",
+            "include/net/tcp_ao.h",
             "include/net/tcp_states.h",
             "include/net/timewait_sock.h",
             "include/net/xdp.h",

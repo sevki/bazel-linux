@@ -5,6 +5,7 @@
 #ifndef __MAUSB_HCD_H__
 #define __MAUSB_HCD_H__
 
+#include <linux/kref.h>
 #include <linux/slab.h>
 #include <linux/usb.h>
 #include <linux/usb/hcd.h>
@@ -128,6 +129,8 @@ struct mausb_usb_device_ctx {
 	bool		addressed;
 	void		*dev_addr;
 	struct rb_node	rb_node;
+	struct list_head endpoints; /* Protected by mhcd->lock */
+	struct kref	refcount;
 };
 
 struct mausb_endpoint_ctx {
@@ -135,6 +138,9 @@ struct mausb_endpoint_ctx {
 	u16	dev_handle;
 	void	*ma_dev;
 	struct mausb_usb_device_ctx *usb_device_ctx;
+	struct usb_host_endpoint    *ep;
+	struct list_head	    list_entry; /* Protected by mhcd->lock */
+	struct kref refcount;
 };
 
 struct mausb_urb_ctx {
@@ -146,6 +152,8 @@ struct mausb_urb_ctx {
 
 int mausb_hcd_create_and_add(struct device *dev);
 void mausb_hcd_urb_complete(struct urb *urb, u32 actual_length, int status);
-void mausb_clear_hcd_madev(u8 port_number);
+void mausb_clear_hcd_madev(u8 port_number, struct mausb_device *ma_dev);
+struct mausb_endpoint_ctx *mausb_get_ep_ctx(struct usb_host_endpoint *ep);
+void mausb_put_ep_ctx(struct mausb_endpoint_ctx *ep_ctx);
 
 #endif /* __MAUSB_HCD_H__ */
