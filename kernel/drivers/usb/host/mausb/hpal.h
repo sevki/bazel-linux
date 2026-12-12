@@ -115,6 +115,7 @@ struct mausb_device {
 	atomic_t	  unresponsive_client;
 
 	atomic_t	  num_of_usb_devices;
+	bool		  disconnecting; /* Protected by mhcd->lock */
 };
 
 struct mausb_urb_ctx *mausb_find_urb_in_tree(struct urb *urb);
@@ -144,7 +145,6 @@ int mausb_data_req_enqueue_event(struct mausb_device *dev, u16 ep_handle,
 				 struct urb *request);
 int mausb_signal_event(struct mausb_device *dev, struct mausb_event *event,
 		       u64 event_id);
-int mausb_insert_urb_in_tree(struct urb *urb, bool link_urb_to_ep);
 
 static inline void mausb_insert_event(struct mausb_device *dev,
 				      struct mausb_completion *event)

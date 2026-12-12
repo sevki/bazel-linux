@@ -18110,6 +18110,7 @@ def kbuild_lib_202a5092():
             "include/linux/page_table_check.h",
             "include/linux/pageblock-flags.h",
             "include/linux/pagemap.h",
+            "include/linux/pagewalk.h",
             "include/linux/panic.h",
             "include/linux/path.h",
             "include/linux/pci.h",

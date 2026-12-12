@@ -22,6 +22,9 @@ static void mausb_signal_empty_mss(void);
 static void mausb_remove_madev_from_list(u8 madev_addr);
 static void mausb_execute_urb_dequeue(struct work_struct *dequeue_work);
 static int mausb_start_heartbeat_timer(void);
+static void mausb_set_data_channel(struct mausb_device *ma_dev,
+				   enum mausb_channel channel,
+				   struct mausb_ip_ctx *ip_ctx);
 
 static inline struct mausb_urb_ctx *__mausb_find_urb_in_tree(struct urb *urb)
 {
@@ -101,48 +104,6 @@ static struct mausb_urb_ctx *mausb_create_urb_ctx(struct urb *urb, int *status)
 	INIT_WORK(&urb_ctx->work, mausb_execute_urb_dequeue);
 
 	return urb_ctx;
-}
-
-int mausb_insert_urb_in_tree(struct urb *urb, bool link_urb_to_ep)
-{
-	unsigned long flags;
-	int status = 0;
-
-	struct mausb_urb_ctx *urb_ctx = mausb_create_urb_ctx(urb, &status);
-
-	if (!urb_ctx)
-		return status;
-
-	spin_lock_irqsave(&mhcd->lock, flags);
-
-	if (link_urb_to_ep) {
-		status = usb_hcd_link_urb_to_ep(urb->hcpriv, urb);
-		if (status) {
-			spin_unlock_irqrestore(&mhcd->lock, flags);
-			dev_err(mausb_host_dev.this_device, "Error %d while linking urb to hcd_endpoint",
-				status);
-			kfree(urb_ctx);
-			return status;
-		}
-	}
-
-	if (mausb_insert_urb_ctx_in_tree(urb_ctx)) {
-		kfree(urb_ctx);
-		if (link_urb_to_ep)
-			usb_hcd_unlink_urb_from_ep(urb->hcpriv, urb);
-		spin_unlock_irqrestore(&mhcd->lock, flags);
-		dev_err(mausb_host_dev.this_device, "Urb_ctx insertion failed");
-		return -EEXIST;
-	}
-
-	mausb_init_data_iterator(&urb_ctx->iterator, urb->transfer_buffer,
-				 urb->transfer_buffer_length, urb->sg,
-				 (unsigned int)urb->num_sgs,
-				 usb_urb_dir_in(urb));
-
-	spin_unlock_irqrestore(&mhcd->lock, flags);
-
-	return 0;
 }
 
 static bool mausb_return_urb_ctx_to_tree(struct mausb_urb_ctx *urb_ctx,
@@ -329,23 +290,33 @@ static void mausb_process_user_finished(struct mausb_device *dev,
 static int mausb_send_mgmt_msg(struct mausb_device *dev,
 			       struct mausb_event *event)
 {
+	char hdr_buf[sizeof(event->mgmt.mgmt_hdr.hdr)] __aligned(4);
 	struct mausb_kvec_data_wrapper wrapper;
 	struct kvec kvec;
 	struct ma_usb_hdr_common *hdr;
 	int status;
 
-	hdr = (struct ma_usb_hdr_common *)event->mgmt.mgmt_hdr.hdr;
+	memcpy(hdr_buf, event->mgmt.mgmt_hdr.hdr, sizeof(hdr_buf));
+	hdr = (struct ma_usb_hdr_common *)hdr_buf;
+
+	if (hdr->length < sizeof(*hdr) || hdr->length > sizeof(hdr_buf)) {
+		dev_err_ratelimited(mausb_host_dev.this_device,
+				    "Invalid MGMT message length: %u",
+				    hdr->length);
+		return -EINVAL;
+	}
 
 	dev_vdbg(mausb_host_dev.this_device, "Sending event=%d, type=%d",
 		 event->type, hdr->type);
 
-	kvec.iov_base	 = hdr;
+	kvec.iov_base	 = hdr_buf;
 	kvec.iov_len	 = hdr->length;
 	wrapper.kvec	 = &kvec;
 	wrapper.kvec_num = 1;
 	wrapper.length	 = hdr->length;
 
-	status = mausb_ip_send(dev->mgmt_channel, &wrapper);
+	/* Pair with smp_store_release() in mausb_init_ip_ctx(). */
+	status = mausb_ip_send(smp_load_acquire(&dev->mgmt_channel), &wrapper);
 	if (status < 0) {
 		dev_err(mausb_host_dev.this_device, "Send failed. Disconnecting... status=%d",
 			status);
@@ -379,6 +350,10 @@ static inline void mausb_port_has_changed_event(struct mausb_device *dev,
 	unsigned long flags;
 
 	spin_lock_irqsave(&mhcd->lock, flags);
+	if (dev->disconnecting) {
+		spin_unlock_irqrestore(&mhcd->lock, flags);
+		return;
+	}
 
 	status = mausb_get_first_free_port_number(&port_number);
 	if (status < 0) {
@@ -544,24 +519,44 @@ static void mausb_socket_disconnect_event(struct work_struct *work)
 	struct mausb_device *dev = container_of(work, struct mausb_device,
 						socket_disconnect_work);
 	struct mausb_event event;
+	struct mausb_ip_ctx *mgmt_channel;
+	unsigned long flags;
+	bool had_mgmt;
 	int status;
+	unsigned int i;
 
 	dev_info(mausb_host_dev.this_device, "Disconnect madev_addr=%d",
 		 dev->madev_addr);
 
-	mausb_ip_disconnect(dev->ctrl_channel);
+	spin_lock_irqsave(&mhcd->lock, flags);
+	dev->disconnecting = true;
+	spin_unlock_irqrestore(&mhcd->lock, flags);
+
+	/* Pair with smp_store_release() in mausb_init_ip_ctx(). */
+	mgmt_channel = smp_load_acquire(&dev->mgmt_channel);
+	had_mgmt = mgmt_channel != NULL;
+
+	/*
+	 * Destroy in connect-callback spawn order (mgmt -> ctrl -> bulk ->
+	 * isoch) so a completing parent connect callback cannot create a child
+	 * channel after teardown has already passed it.
+	 */
+	mausb_destroy_ip_ctx(mgmt_channel);
+	WRITE_ONCE(dev->mgmt_channel, NULL);
+
 	mausb_destroy_ip_ctx(dev->ctrl_channel);
 	dev->ctrl_channel = NULL;
 
-	mausb_ip_disconnect(dev->bulk_channel);
 	mausb_destroy_ip_ctx(dev->bulk_channel);
 	dev->bulk_channel = NULL;
 
-	mausb_ip_disconnect(dev->isoch_channel);
 	mausb_destroy_ip_ctx(dev->isoch_channel);
 	dev->isoch_channel = NULL;
 
-	if (dev->mgmt_channel) {
+	for (i = 0; i < MAUSB_CHANNEL_MAP_LENGTH; ++i)
+		mausb_set_data_channel(dev, i, NULL);
+
+	if (had_mgmt) {
 		memset(&event, 0, sizeof(event));
 		event.type = MAUSB_EVENT_TYPE_NETWORK_DISCONNECTED;
 		event.data.device_id = dev->id;
@@ -574,28 +569,35 @@ static void mausb_socket_disconnect_event(struct work_struct *work)
 		dev_info(mausb_host_dev.this_device, "Releasing MAUSB device ref");
 		kref_put(&dev->refcount, mausb_release_ma_dev_async);
 	}
-
-	mausb_ip_disconnect(dev->mgmt_channel);
-	mausb_destroy_ip_ctx(dev->mgmt_channel);
-	dev->mgmt_channel = NULL;
-
-	memset(dev->channel_map, 0, sizeof(dev->channel_map));
 }
 
 static void mausb_disconnect_ma_dev(struct mausb_device *dev)
 {
+	unsigned long flags;
+	bool no_usb_devs;
+
 	dev_info(mausb_host_dev.this_device, "Disconnecting MAUSB device madev_addr=%d",
 		 dev->madev_addr);
 
+	spin_lock_irqsave(&mhcd->lock, flags);
+	dev->disconnecting = true;
+	no_usb_devs = atomic_read(&dev->num_of_usb_devices) == 0;
+	spin_unlock_irqrestore(&mhcd->lock, flags);
+
 	if (!dev->dev_connected) {
 		dev_warn(mausb_host_dev.this_device, "MAUSB device is not connected");
-		kref_put(&dev->refcount, mausb_release_ma_dev_async);
+		if (dev->mgmt_channel)
+			queue_work(dev->workq, &dev->socket_disconnect_work);
 		return;
 	}
+
 	mausb_hcd_disconnect(dev->port_number, dev->dev_type, dev->dev_speed);
 
 	if (dev->dev_type == USB30HUB)
 		mausb_hcd_disconnect(dev->port_number, USB20HUB, HIGH_SPEED);
+
+	if (no_usb_devs && dev->mgmt_channel)
+		queue_work(dev->workq, &dev->socket_disconnect_work);
 }
 
 static void mausb_hcd_disconnect_event(struct work_struct *work)
@@ -663,7 +665,7 @@ static void mausb_delete_madev(struct work_struct *work)
 	flush_workqueue(dev->workq);
 	destroy_workqueue(dev->workq);
 
-	mausb_clear_hcd_madev(dev->port_number);
+	mausb_clear_hcd_madev(dev->port_number, dev);
 
 	mausb_ring_buffer_cleanup(dev->ring_buffer);
 	mausb_ring_buffer_destroy(dev->ring_buffer);
@@ -739,14 +741,14 @@ static void mausb_heartbeat_timer_func(struct timer_list *timer)
 	}
 }
 
-static struct mausb_device *
-mausb_create_madev(struct mausb_device_address dev_addr, u8 madev_address,
-		   int *status)
+static int mausb_create_madev(struct mausb_device_address dev_addr,
+			      u8 madev_address)
 {
 	struct mausb_device *dev;
 	unsigned long flags;
 	char workq_name[16];
 	struct workqueue_struct *workq;
+	int error;
 
 	memset(workq_name, 0, sizeof(workq_name));
 	sprintf(workq_name, "%x", madev_address);
@@ -756,42 +758,14 @@ mausb_create_madev(struct mausb_device_address dev_addr, u8 madev_address,
 		 workq_name);
 
 	workq = alloc_ordered_workqueue(workq_name, WQ_MEM_RECLAIM);
-	if (!workq) {
-		*status = -ENOMEM;
-		return NULL;
-	}
+	if (!workq)
+		return -ENOMEM;
 
-	spin_lock_irqsave(&mss.lock, flags);
-
-	if (mss.deinit_in_progress) {
-		spin_unlock_irqrestore(&mss.lock, flags);
-		dev_alert(mausb_host_dev.this_device, "Device creating failed - mss deinit in progress");
-		flush_workqueue(workq);
-		destroy_workqueue(workq);
-		*status = -ESHUTDOWN;
-		return NULL;
-	}
-
-	dev = mausb_get_dev_from_addr_unsafe(madev_address);
-	if (dev) {
-		spin_unlock_irqrestore(&mss.lock, flags);
-		dev_warn(mausb_host_dev.this_device, "MAUSB device already connected, madev_address=%x",
-			 madev_address);
-		flush_workqueue(workq);
-		destroy_workqueue(workq);
-		*status = -EEXIST;
-		return NULL;
-	}
-
-	dev = kzalloc(sizeof(*dev), GFP_ATOMIC);
-
+	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
 	if (!dev) {
-		spin_unlock_irqrestore(&mss.lock, flags);
 		dev_alert(mausb_host_dev.this_device, "Could not allocate MAUSB device!");
-		flush_workqueue(workq);
-		destroy_workqueue(workq);
-		*status = -ENOMEM;
-		return NULL;
+		error = -ENOMEM;
+		goto err_workq;
 	}
 
 	dev_dbg(mausb_host_dev.this_device, "Create MAUSB device.");
@@ -824,6 +798,33 @@ mausb_create_madev(struct mausb_device_address dev_addr, u8 madev_address,
 	dev->madev_addr = madev_address;
 	dev->net_ns = get_net(current->nsproxy->net_ns);
 
+	error = mausb_init_ip_ctx(&dev->mgmt_channel, dev->net_ns,
+				  dev->dev_addr.ip.address,
+				  dev->dev_addr.ip.port.management, dev,
+				  mausb_ip_callback, MAUSB_MGMT_CHANNEL);
+	if (error) {
+		dev_err(mausb_host_dev.this_device, "Mgmt ip context init failed: error=%d",
+			error);
+		goto err_ip_ctx;
+	}
+
+	spin_lock_irqsave(&mss.lock, flags);
+
+	if (mss.deinit_in_progress) {
+		spin_unlock_irqrestore(&mss.lock, flags);
+		dev_alert(mausb_host_dev.this_device, "Device creating failed - mss deinit in progress");
+		error = -ESHUTDOWN;
+		goto err_destroy_ip;
+	}
+
+	if (mausb_get_dev_from_addr_unsafe(madev_address)) {
+		spin_unlock_irqrestore(&mss.lock, flags);
+		dev_warn(mausb_host_dev.this_device, "MAUSB device already connected, madev_address=%x",
+			 madev_address);
+		error = -EEXIST;
+		goto err_destroy_ip;
+	}
+
 	if (!list_empty(&mss.available_ring_buffers)) {
 		dev->ring_buffer = container_of(mss.available_ring_buffers.next,
 						struct mausb_ring_buffer,
@@ -837,9 +838,20 @@ mausb_create_madev(struct mausb_device_address dev_addr, u8 madev_address,
 
 	reinit_completion(&mss.empty);
 
+	mausb_ip_connect_async(dev->mgmt_channel);
+
 	spin_unlock_irqrestore(&mss.lock, flags);
 
-	return dev;
+	return 0;
+
+err_destroy_ip:
+	mausb_destroy_ip_ctx(dev->mgmt_channel);
+err_ip_ctx:
+	put_net(dev->net_ns);
+	kfree(dev);
+err_workq:
+	destroy_workqueue(workq);
+	return error;
 }
 
 void mausb_release_ma_dev_async(struct kref *kref)
@@ -855,7 +867,7 @@ void mausb_release_ma_dev_async(struct kref *kref)
 int mausb_initiate_dev_connection(struct mausb_device_address dev_addr,
 				  u8 madev_address)
 {
-	int error = 0;
+	int error;
 	struct mausb_device *dev;
 	unsigned long flags;
 
@@ -869,25 +881,12 @@ int mausb_initiate_dev_connection(struct mausb_device_address dev_addr,
 		return -EEXIST;
 	}
 
-	dev = mausb_create_madev(dev_addr, madev_address, &error);
-	if (!dev)
+	error = mausb_create_madev(dev_addr, madev_address);
+	if (error)
 		return error;
 
 	dev_info(mausb_host_dev.this_device, "New MAUSB device created madev_addr=%d",
 		 madev_address);
-
-	error = mausb_init_ip_ctx(&dev->mgmt_channel, dev->net_ns,
-				  dev->dev_addr.ip.address,
-				  dev->dev_addr.ip.port.management, dev,
-				  mausb_ip_callback, MAUSB_MGMT_CHANNEL);
-	if (error) {
-		dev_err(mausb_host_dev.this_device, "Mgmt ip context init failed: error=%d",
-			error);
-		kref_put(&dev->refcount, mausb_release_ma_dev_async);
-		return error;
-	}
-
-	mausb_ip_connect_async(dev->mgmt_channel);
 
 	return 0;
 }
@@ -932,8 +931,14 @@ int mausb_enqueue_event_to_user(struct mausb_device *dev,
 	event->madev_addr = dev->madev_addr;
 	status = mausb_ring_buffer_put(dev->ring_buffer, event);
 	if (status < 0) {
-		dev_err(mausb_host_dev.this_device, "Ring buffer operation failed");
-		mausb_cleanup_ring_buffer_event(event);
+		dev_err_ratelimited(mausb_host_dev.this_device,
+				    "Ring buffer operation failed");
+		/*
+		 * Only received data events carry a buffer owned by this path;
+		 * URB-bearing events are unwound by their callers.
+		 */
+		if (event->type == MAUSB_EVENT_TYPE_RECEIVED_DATA_MSG)
+			mausb_release_event_resources(event);
 		return status;
 	}
 
@@ -946,9 +951,22 @@ int mausb_enqueue_event_to_user(struct mausb_device *dev,
 int mausb_data_req_enqueue_event(struct mausb_device *dev, u16 ep_handle,
 				 struct urb *request)
 {
-	int status;
+	int status = 0;
+	unsigned long flags;
 	struct mausb_event mausb_event;
+	struct mausb_urb_ctx *urb_ctx;
 
+	urb_ctx = mausb_create_urb_ctx(request, &status);
+	if (!urb_ctx)
+		return status;
+
+	mausb_init_data_iterator(&urb_ctx->iterator, request->transfer_buffer,
+				 request->transfer_buffer_length, request->sg,
+				 (unsigned int)request->num_sgs,
+				 usb_urb_dir_in(request));
+
+	memset(&mausb_event, 0, sizeof(mausb_event));
+	mausb_event.madev_addr = dev->madev_addr;
 	mausb_event.type   = MAUSB_EVENT_TYPE_SEND_DATA_MSG;
 	mausb_event.status = 0;
 
@@ -989,11 +1007,59 @@ int mausb_data_req_enqueue_event(struct mausb_device *dev, u16 ep_handle,
 		       &request->dev->route, sizeof(request->dev->route));
 	}
 
-	status = mausb_enqueue_event_to_user(dev, &mausb_event);
-	if (status < 0)
-		dev_err(&request->dev->dev, "Failed to enqueue event to user-space ep_handle=%#x, status=%d",
-			mausb_event.data.ep_handle, status);
+	/*
+	 * Hold mhcd->lock across usb_hcd_link_urb_to_ep(), tree insertion,
+	 * ring insertion, and use_count increment so a concurrent dequeue or
+	 * completion cannot give back or free the URB before enqueue commits.
+	 */
+	spin_lock_irqsave(&mhcd->lock, flags);
 
+	if (atomic_read(&dev->unresponsive_client)) {
+		dev_err_ratelimited(&request->dev->dev,
+				    "Client is not responsive anymore - finish urb immediately");
+		status = -EHOSTDOWN;
+		goto err_unlock;
+	}
+
+	status = usb_hcd_link_urb_to_ep(request->hcpriv, request);
+	if (status) {
+		dev_err_ratelimited(mausb_host_dev.this_device,
+				    "Error %d while linking urb to hcd_endpoint",
+				    status);
+		goto err_unlock;
+	}
+
+	if (mausb_insert_urb_ctx_in_tree(urb_ctx)) {
+		dev_err_ratelimited(mausb_host_dev.this_device,
+				    "Urb_ctx insertion failed");
+		status = -EEXIST;
+		goto err_unlink;
+	}
+
+	status = mausb_ring_buffer_put(dev->ring_buffer, &mausb_event);
+	if (status < 0) {
+		dev_err_ratelimited(&request->dev->dev,
+				    "Failed to enqueue event to user-space ep_handle=%#x, status=%d",
+				    mausb_event.data.ep_handle, status);
+		goto err_delete;
+	}
+
+	atomic_inc(&request->use_count);
+	spin_unlock_irqrestore(&mhcd->lock, flags);
+
+	mausb_notify_ring_events(dev->ring_buffer);
+	dev_vdbg(mausb_host_dev.this_device, "User-space notification sent.");
+
+	return 0;
+
+err_delete:
+	mausb_delete_urb_ctx_from_tree(urb_ctx);
+err_unlink:
+	usb_hcd_unlink_urb_from_ep(request->hcpriv, request);
+err_unlock:
+	spin_unlock_irqrestore(&mhcd->lock, flags);
+	mausb_uninit_data_iterator(&urb_ctx->iterator);
+	kfree(urb_ctx);
 	return status;
 }
 
@@ -1093,24 +1159,30 @@ static void mausb_execute_urb_dequeue(struct work_struct *dequeue_work)
 	struct mausb_endpoint_ctx *ep_ctx;
 	struct mausb_device	  *ma_dev;
 	struct mausb_event	  mausb_event;
+	u16 ep_handle;
+	u16 dev_handle;
 	int status = 0;
 
-	ep_ctx = urb->ep->hcpriv;
+	ep_ctx = mausb_get_ep_ctx(urb->ep);
+	if (!ep_ctx)
+		goto complete_urb;
+
 	ma_dev = ep_ctx->ma_dev;
+	ep_handle = READ_ONCE(ep_ctx->ep_handle);
+	dev_handle = ep_ctx->dev_handle;
 
 	if (atomic_read(&ma_dev->unresponsive_client)) {
 		dev_err(mausb_host_dev.this_device, "Client is not responsive anymore - finish urb immediately urb=%p, ep_handle=%#x, dev_handle=%#x",
-			urb, ep_ctx->ep_handle, ep_ctx->dev_handle);
+			urb, ep_handle, dev_handle);
 		goto complete_urb;
 	}
 
 	dev_vdbg(mausb_host_dev.this_device, "urb=%p, ep_handle=%#x, dev_handle=%#x",
-		 urb, ep_ctx->ep_handle, ep_ctx->dev_handle);
+		 urb, ep_handle, dev_handle);
 
 	if (!usb_endpoint_xfer_isoc(&urb->ep->desc)) {
-		status = mausb_canceltransfer_event_to_user(ep_ctx->ma_dev,
-							    ep_ctx->dev_handle,
-							    ep_ctx->ep_handle,
+		status = mausb_canceltransfer_event_to_user(ma_dev, dev_handle,
+							    ep_handle,
 							    (uintptr_t)urb);
 		if (status < 0)
 			goto complete_urb;
@@ -1124,13 +1196,13 @@ static void mausb_execute_urb_dequeue(struct work_struct *dequeue_work)
 	mausb_event.data.transfer_type =
 				mausb_transfer_type_from_usb(&urb->ep->desc);
 	mausb_event.data.device_id     = ma_dev->id;
-	mausb_event.data.ep_handle     = ep_ctx->ep_handle;
+	mausb_event.data.ep_handle     = ep_handle;
 	mausb_event.data.urb	       = (uintptr_t)urb;
 	mausb_event.data.direction     = (usb_urb_dir_in(urb) ?
 						MAUSB_DATA_MSG_DIRECTION_IN :
 						MAUSB_DATA_MSG_DIRECTION_OUT);
 
-	status = mausb_enqueue_event_to_user(ep_ctx->ma_dev, &mausb_event);
+	status = mausb_enqueue_event_to_user(ma_dev, &mausb_event);
 	if (status < 0) {
 		dev_alert(mausb_host_dev.this_device, "Failed to enqueue event to user-space ep_handle=%#x, status=%d",
 			  mausb_event.data.ep_handle, status);
@@ -1143,9 +1215,11 @@ static void mausb_execute_urb_dequeue(struct work_struct *dequeue_work)
 		goto complete_urb;
 	}
 
+	mausb_put_ep_ctx(ep_ctx);
 	return;
 
 complete_urb:
+	mausb_put_ep_ctx(ep_ctx);
 
 	/* Deallocate urb_ctx */
 	mausb_uninit_data_iterator(&urb_ctx->iterator);
@@ -1345,7 +1419,19 @@ struct mausb_ip_ctx *mausb_get_data_channel(struct mausb_device *ma_dev,
 	if (channel >= MAUSB_CHANNEL_MAP_LENGTH)
 		return NULL;
 
-	return ma_dev->channel_map[channel];
+	/* Pair with smp_store_release() in mausb_set_data_channel(). */
+	return smp_load_acquire(&ma_dev->channel_map[channel]);
+}
+
+static void mausb_set_data_channel(struct mausb_device *ma_dev,
+				   enum mausb_channel channel,
+				   struct mausb_ip_ctx *ip_ctx)
+{
+	if (channel >= MAUSB_CHANNEL_MAP_LENGTH)
+		return;
+
+	/* Pair with smp_load_acquire() in mausb_get_data_channel(). */
+	smp_store_release(&ma_dev->channel_map[channel], ip_ctx);
 }
 
 int mausb_send_data(struct mausb_device *dev, enum mausb_channel channel_num,
@@ -1370,15 +1456,26 @@ int mausb_send_data(struct mausb_device *dev, enum mausb_channel channel_num,
 
 int mausb_send_transfer_ack(struct mausb_device *dev, struct mausb_event *event)
 {
+	char ack_buf[sizeof(event->data.hdr_ack)] __aligned(4);
 	struct ma_usb_hdr_common *ack_hdr;
 	struct kvec kvec;
 	struct mausb_kvec_data_wrapper data_to_send;
 	enum mausb_channel channel;
 
-	ack_hdr = (struct ma_usb_hdr_common *)(&event->data.hdr_ack);
+	memcpy(ack_buf, event->data.hdr_ack, sizeof(ack_buf));
+	ack_hdr = (struct ma_usb_hdr_common *)ack_buf;
+	if (ack_hdr->length == 0)
+		return 0;
+	if (ack_hdr->length < sizeof(*ack_hdr) ||
+	    ack_hdr->length > sizeof(ack_buf)) {
+		dev_err_ratelimited(mausb_host_dev.this_device,
+				    "Invalid transfer ack length: %u",
+				    ack_hdr->length);
+		return -EINVAL;
+	}
 
 	data_to_send.kvec	    = &kvec;
-	data_to_send.kvec->iov_base = ack_hdr;
+	data_to_send.kvec->iov_base = ack_buf;
 	data_to_send.kvec->iov_len  = ack_hdr->length;
 	data_to_send.kvec_num	    = 1;
 	data_to_send.length	    = ack_hdr->length;
@@ -1434,7 +1531,8 @@ int mausb_receive_data_msg(struct mausb_device *dev, struct mausb_event *event)
 	if (!mausb_isoch_data_event(event)) {
 		status = mausb_send_transfer_ack(dev, event);
 		if (status < 0) {
-			dev_warn(mausb_host_dev.this_device, "Sending acknowledgment failed");
+			dev_warn_ratelimited(mausb_host_dev.this_device,
+					     "Sending acknowledgment failed");
 			goto cleanup;
 		}
 	}
@@ -1533,7 +1631,6 @@ static void mausb_init_ip_ctx_helper(struct mausb_device *dev,
 		return;
 	}
 
-	dev->channel_map[channel] = *ip_ctx;
 	mausb_ip_connect_async(*ip_ctx);
 }
 
@@ -1541,6 +1638,7 @@ static void mausb_connect_callback(struct mausb_device *dev,
 				   enum mausb_channel channel, int status)
 {
 	struct mausb_device_address *dev_addr = &dev->dev_addr;
+	struct mausb_ip_ctx *fallback;
 
 	dev_info(mausb_host_dev.this_device, "Connect callback for channel=%d with status=%d",
 		      channel, status);
@@ -1552,8 +1650,8 @@ static void mausb_connect_callback(struct mausb_device *dev,
 
 	if (channel == MAUSB_MGMT_CHANNEL) {
 		if (dev_addr->ip.port.control == 0) {
-			dev->channel_map[MAUSB_CTRL_CHANNEL] =
-				dev->mgmt_channel;
+			mausb_set_data_channel(dev, MAUSB_CTRL_CHANNEL,
+					       dev->mgmt_channel);
 			channel = MAUSB_CTRL_CHANNEL;
 		} else {
 			mausb_init_ip_ctx_helper(dev, &dev->ctrl_channel,
@@ -1564,9 +1662,15 @@ static void mausb_connect_callback(struct mausb_device *dev,
 	}
 
 	if (channel == MAUSB_CTRL_CHANNEL) {
+		if (dev_addr->ip.port.control != 0)
+			mausb_set_data_channel(dev, MAUSB_CTRL_CHANNEL,
+					       dev->ctrl_channel);
+
 		if (dev_addr->ip.port.bulk == 0) {
-			dev->channel_map[MAUSB_BULK_CHANNEL] =
-				dev->channel_map[MAUSB_CTRL_CHANNEL];
+			fallback = mausb_get_data_channel(dev,
+							  MAUSB_CTRL_CHANNEL);
+			mausb_set_data_channel(dev, MAUSB_BULK_CHANNEL,
+					       fallback);
 			channel = MAUSB_BULK_CHANNEL;
 		} else {
 			mausb_init_ip_ctx_helper(dev, &dev->bulk_channel,
@@ -1577,10 +1681,16 @@ static void mausb_connect_callback(struct mausb_device *dev,
 	}
 
 	if (channel == MAUSB_BULK_CHANNEL) {
+		if (dev_addr->ip.port.bulk != 0)
+			mausb_set_data_channel(dev, MAUSB_BULK_CHANNEL,
+					       dev->bulk_channel);
+
 		if (dev_addr->ip.port.isochronous == 0) {
 			/* if there is no isoch port use tcp for it */
-			dev->channel_map[MAUSB_ISOCH_CHANNEL] =
-				dev->channel_map[MAUSB_BULK_CHANNEL];
+			fallback = mausb_get_data_channel(dev,
+							  MAUSB_BULK_CHANNEL);
+			mausb_set_data_channel(dev, MAUSB_ISOCH_CHANNEL,
+					       fallback);
 			channel = MAUSB_ISOCH_CHANNEL;
 		} else {
 			mausb_init_ip_ctx_helper(dev, &dev->isoch_channel,
@@ -1591,8 +1701,12 @@ static void mausb_connect_callback(struct mausb_device *dev,
 	}
 
 	if (channel == MAUSB_ISOCH_CHANNEL) {
-		dev->channel_map[MAUSB_INTR_CHANNEL] =
-				dev->channel_map[MAUSB_CTRL_CHANNEL];
+		if (dev_addr->ip.port.isochronous != 0)
+			mausb_set_data_channel(dev, MAUSB_ISOCH_CHANNEL,
+					       dev->isoch_channel);
+
+		fallback = mausb_get_data_channel(dev, MAUSB_CTRL_CHANNEL);
+		mausb_set_data_channel(dev, MAUSB_INTR_CHANNEL, fallback);
 		mausb_on_madev_connected(dev);
 	}
 }
@@ -1610,6 +1724,7 @@ static void mausb_handle_receive_event(struct mausb_device *dev,
 {
 	struct mausb_event event;
 
+	memset(&event, 0, sizeof(event));
 	event.madev_addr = dev->madev_addr;
 
 	if (status <= 0) {
@@ -1629,8 +1744,8 @@ static void mausb_handle_receive_event(struct mausb_device *dev,
 		status = mausb_enqueue_event_to_user(dev, &event);
 
 	if (status < 0)
-		dev_err(mausb_host_dev.this_device, "Failed to enqueue, status=%d",
-			status);
+		dev_err_ratelimited(mausb_host_dev.this_device,
+				    "Failed to enqueue, status=%d", status);
 }
 
 void mausb_ip_callback(void *ctx, enum mausb_channel channel,
@@ -1988,7 +2103,8 @@ int mausb_ring_buffer_put(struct mausb_ring_buffer *ring,
 	spin_lock_irqsave(&ring->lock, flags);
 
 	if (ring->buffer_full) {
-		dev_err(mausb_host_dev.this_device, "Ring buffer is full");
+		dev_err_ratelimited(mausb_host_dev.this_device,
+				    "Ring buffer is full");
 		spin_unlock_irqrestore(&ring->lock, flags);
 		return -ENOSPC;
 	}

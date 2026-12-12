@@ -580,7 +580,6 @@ def kbuild_arch_x86_events_intel_9caa37f1():
             "include/linux/sched.h",
             "include/linux/sched/coredump.h",
             "include/linux/sched/cpufreq.h",
-            "include/linux/sched/deadline.h",
             "include/linux/sched/idle.h",
             "include/linux/sched/jobctl.h",
             "include/linux/sched/mm.h",

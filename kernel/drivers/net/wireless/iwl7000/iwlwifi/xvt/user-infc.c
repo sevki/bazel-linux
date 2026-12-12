@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 /*
- * Copyright (C) 2005-2014, 2018-2025 Intel Corporation
+ * Copyright (C) 2005-2014, 2018-2026 Intel Corporation
  * Copyright (C) 2013-2015 Intel Mobile Communications GmbH
  * Copyright (C) 2015-2017 Intel Deutschland GmbH
  */
@@ -33,10 +33,6 @@
 #include "fw/pnvm.h"
 
 #define XVT_UCODE_CALIB_TIMEOUT (CPTCFG_IWL_TIMEOUT_FACTOR * HZ)
-#define XVT_SCU_BASE	(0xe6a00000)
-#define XVT_SCU_SNUM1	(XVT_SCU_BASE + 0x300)
-#define XVT_SCU_SNUM2	(XVT_SCU_SNUM1 + 0x4)
-#define XVT_SCU_SNUM3	(XVT_SCU_SNUM2 + 0x4)
 #define XVT_MAX_TX_COUNT (ULLONG_MAX)
 #define XVT_LMAC_0_STA_ID (0) /* must be aligned with station id added in USC */
 #define XVT_LMAC_1_STA_ID (2) /* must be aligned with station id added in USC */
@@ -1524,9 +1520,16 @@ static int iwl_xvt_modulated_tx_handler(void *data)
 static int iwl_xvt_modulated_tx_infinite_stop(struct iwl_xvt *xvt,
 					      struct iwl_tm_data *data_in)
 {
-	u32 lmac_id = ((struct iwl_xvt_tx_mod_stop *)data_in->data)->lmac_id;
+	struct iwl_xvt_tx_mod_stop *stop;
 
-	return _iwl_xvt_modulated_tx_infinite_stop(&xvt->tx_meta_data[lmac_id]);
+	if (!data_in->data || data_in->len < sizeof(*stop))
+		return -EINVAL;
+
+	stop = (struct iwl_xvt_tx_mod_stop *)data_in->data;
+	if (stop->lmac_id >= ARRAY_SIZE(xvt->tx_meta_data))
+		return -EINVAL;
+
+	return _iwl_xvt_modulated_tx_infinite_stop(&xvt->tx_meta_data[stop->lmac_id]);
 }
 
 static inline int map_sta_to_lmac(struct iwl_xvt *xvt, u8 sta_id)
@@ -1587,6 +1590,25 @@ static int iwl_xvt_start_tx(struct iwl_xvt *xvt,
 		 "TX is already in progress\n"))
 		return -EINVAL;
 
+	for (u32 i = 0; i < tx_start->num_of_different_frames; i++) {
+		u8 payload_index = tx_start->frames_data[i].payload_index;
+		u8 queue = tx_start->frames_data[i].queue;
+
+		if (payload_index >= ARRAY_SIZE(xvt->payloads) ||
+		    !xvt->payloads[payload_index]) {
+			IWL_ERR(xvt,
+				"invalid payload index %u for frame %u\n",
+				payload_index, i);
+			return -EINVAL;
+		}
+
+		if (queue >= ARRAY_SIZE(xvt->queue_data)) {
+			IWL_ERR(xvt, "invalid queue %u for frame %u\n",
+				queue, i);
+			return -EINVAL;
+		}
+	}
+
 	xvt->is_enhanced_tx = true;
 
 	task_data = kzalloc(struct_size(task_data, tx_start_data.frames_data,
@@ -1615,12 +1637,19 @@ static int iwl_xvt_start_tx(struct iwl_xvt *xvt,
 }
 
 static int iwl_xvt_set_tx_payload(struct iwl_xvt *xvt,
-				  struct iwl_xvt_driver_command_req *req)
+				  struct iwl_xvt_driver_command_req *req,
+				  u32 req_data_len)
 {
 	struct iwl_xvt_set_tx_payload *input =
 		(struct iwl_xvt_set_tx_payload *)req->input_data;
-	u32 size = sizeof(struct tx_payload) + input->length;
 	struct tx_payload *payload_struct;
+	u32 size;
+
+	if (req_data_len < sizeof(*input) ||
+	    input->length > req_data_len - sizeof(*input))
+		return -EINVAL;
+
+	size = sizeof(struct tx_payload) + input->length;
 
 	if (WARN(input->index >= IWL_XVT_MAX_PAYLOADS_AMOUNT,
 		 "invalid payload index\n"))
@@ -1814,26 +1843,6 @@ static int iwl_xvt_free_dma(struct iwl_xvt *xvt,
 	return 0;
 }
 
-static int iwl_xvt_get_chip_id(struct iwl_xvt *xvt,
-			       struct iwl_tm_data *data_out)
-{
-	struct iwl_xvt_chip_id *chip_id;
-
-	chip_id = kmalloc(sizeof(struct iwl_xvt_chip_id), GFP_KERNEL);
-	if (!chip_id)
-		return -ENOMEM;
-
-	chip_id->registers[0] = ioread32((void __force __iomem *)XVT_SCU_SNUM1);
-	chip_id->registers[1] = ioread32((void __force __iomem *)XVT_SCU_SNUM2);
-	chip_id->registers[2] = ioread32((void __force __iomem *)XVT_SCU_SNUM3);
-
-
-	data_out->data = chip_id;
-	data_out->len = sizeof(struct iwl_xvt_chip_id);
-
-	return 0;
-}
-
 static int iwl_xvt_get_mac_addr_info(struct iwl_xvt *xvt,
 				     struct iwl_tm_data *data_out)
 {
@@ -1979,6 +1988,9 @@ static int iwl_xvt_config_txq_old(struct iwl_xvt *xvt,
 		.sta_id = conf->sta_id,
 		.tid = conf->tid,
 	};
+
+	if (conf->scd_queue >= ARRAY_SIZE(xvt->queue_data))
+		return -EINVAL;
 
 	if (req->max_out_length < sizeof(txq_resp))
 		return -ENOBUFS;
@@ -2133,14 +2145,14 @@ iwl_xvt_get_rx_agg_stats_cmd(struct iwl_xvt *xvt,
 {
 	struct iwl_xvt_get_rx_agg_stats *params = (void *)req->input_data;
 	struct iwl_xvt_get_rx_agg_stats_resp *stats_resp =
-						(void *)resp->resp_data;
+		(void *)resp->resp_data;
 	struct iwl_xvt_reorder_buffer *buffer;
 	int i;
 
 	IWL_DEBUG_INFO(xvt, "get rx agg stats: sta_id=%d, tid=%d\n",
 		       params->sta_id, params->tid);
 
-	if (req->max_out_length < sizeof(stats_resp))
+	if (req->max_out_length < sizeof(*stats_resp))
 		return -ENOBUFS;
 
 	for (i = 0; i < ARRAY_SIZE(xvt->reorder_bufs); i++) {
@@ -2187,10 +2199,16 @@ static int iwl_xvt_handle_driver_cmd(struct iwl_xvt *xvt,
 				     struct iwl_tm_data *data_in,
 				     struct iwl_tm_data *data_out)
 {
-	struct iwl_xvt_driver_command_req *req = data_in->data;
 	struct iwl_xvt_driver_command_resp *resp = NULL;
-	__u32 cmd_id = req->command_id;
+	struct iwl_xvt_driver_command_req *req;
+	__u32 cmd_id;
 	int err = 0;
+
+	if (!data_in->data || data_in->len < sizeof(*req))
+		return -EINVAL;
+
+	req = data_in->data;
+	cmd_id = req->command_id;
 
 	IWL_DEBUG_INFO(xvt, "handle driver command 0x%X\n", cmd_id);
 
@@ -2206,7 +2224,8 @@ static int iwl_xvt_handle_driver_cmd(struct iwl_xvt *xvt,
 		err = iwl_xvt_config_txq(xvt, data_in->len, req, resp);
 		break;
 	case IWL_DRV_CMD_SET_TX_PAYLOAD:
-		err = iwl_xvt_set_tx_payload(xvt, req);
+		err = iwl_xvt_set_tx_payload(xvt, req,
+					     data_in->len - sizeof(*req));
 		break;
 	case IWL_DRV_CMD_TX_START:
 		err = iwl_xvt_start_tx(xvt, req, data_in->len -
@@ -2434,9 +2453,6 @@ int iwl_xvt_user_cmd_execute(struct iwl_testmode *testmode, u32 cmd,
 
 	case IWL_XVT_CMD_FREE_DMA:
 		ret = iwl_xvt_free_dma(xvt, data_in);
-		break;
-	case IWL_XVT_CMD_GET_CHIP_ID:
-		ret = iwl_xvt_get_chip_id(xvt, data_out);
 		break;
 
 	case IWL_XVT_CMD_GET_MAC_ADDR_INFO:
