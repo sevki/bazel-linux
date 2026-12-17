@@ -200,28 +200,6 @@ module_param(eager_page_split, bool, 0644);
 static bool __read_mostly mitigate_smt_rsb;
 module_param(mitigate_smt_rsb, bool, 0444);
 
-#ifdef CONFIG_PARAVIRT_SCHED_KVM
-/*
- * Maximum allowable boosted time for a guest kernel critical section.
- */
-unsigned int pvsched_max_kerncs_us = 3000;
-module_param(pvsched_max_kerncs_us, uint, 0644);
-
-/*
- * Maximum allowable boosted time for a guest task.
- */
-unsigned int pvsched_max_taskprio_us = 500000;
-module_param(pvsched_max_taskprio_us, uint, 0644);
-
-static enum hrtimer_restart boost_throttle_timer_fn(struct hrtimer *data)
-{
-	struct vcpu_pv_sched *pv_sched = container_of(data, struct vcpu_pv_sched, boost_thr_timer);
-
-	trace_kvm_pvsched_hrtimer_expire(pv_sched);
-	return HRTIMER_NORESTART;
-}
-#endif
-
 /*
  * Restoring the host value for MSRs that are only consumed when running in
  * usermode, e.g. SYSCALL MSRs and TSC_AUX, can be deferred until the CPU
@@ -2233,15 +2211,6 @@ fastpath_t handle_fastpath_set_msr_irqoff(struct kvm_vcpu *vcpu)
 			ret = EXIT_FASTPATH_REENTER_GUEST;
 		}
 		break;
-#ifdef CONFIG_PARAVIRT_SCHED_KVM
-	case MSR_KVM_PV_SCHED:
-		data = kvm_read_edx_eax(vcpu);
-		if (data == ULLONG_MAX) {
-			kvm_skip_emulated_instruction(vcpu);
-			ret = EXIT_FASTPATH_EXIT_HANDLED;
-		}
-		break;
-#endif
 	default:
 		break;
 	}
@@ -3920,37 +3889,6 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
 			return 1;
 		break;
 
-#ifdef CONFIG_PARAVIRT_SCHED_KVM
-	case MSR_KVM_PV_SCHED:
-		if (!guest_pv_has(vcpu, KVM_FEATURE_PV_SCHED))
-			return 1;
-
-		if (!(data & KVM_MSR_ENABLED))
-			break;
-
-		if (!(data & ~KVM_MSR_ENABLED) && vcpu->arch.pv_sched.msr_val) {
-			/*
-			 * Disable the feature
-			 */
-			vcpu->arch.pv_sched.msr_val = 0;
-			kvm_vcpu_set_sched(vcpu,
-				kvm_arch_vcpu_default_sched_attr(&vcpu->arch));
-		} else if (!kvm_gfn_to_hva_cache_init(vcpu->kvm,
-				&vcpu->arch.pv_sched.data, data & ~KVM_MSR_ENABLED,
-				sizeof(struct pv_sched_data))) {
-			vcpu->arch.pv_sched.msr_val = data;
-			kvm_arch_vcpu_set_default_sched_attr(&vcpu->arch,
-				kvm_vcpu_get_sched(vcpu));
-			kvm_vcpu_set_sched(vcpu,
-				kvm_arch_vcpu_default_sched_attr(&vcpu->arch));
-		} else {
-			kvm_debug_ratelimited(
-				"kvm:%p, vcpu:%p, msr: %llx, kvm_gfn_to_hva_cache_init failed!\n",
-				vcpu->kvm, vcpu, data & ~KVM_MSR_ENABLED);
-		}
-		break;
-#endif
-
 	case MSR_KVM_POLL_CONTROL:
 		if (!guest_pv_has(vcpu, KVM_FEATURE_POLL_CONTROL))
 			return KVM_MSR_RET_UNSUPPORTED;
@@ -4316,11 +4254,6 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
 
 		msr_info->data = vcpu->arch.pv_eoi.msr_val;
 		break;
-#ifdef CONFIG_PARAVIRT_SCHED_KVM
-	case MSR_KVM_PV_SCHED:
-		msr_info->data = vcpu->arch.pv_sched.msr_val;
-		break;
-#endif
 	case MSR_KVM_POLL_CONTROL:
 		if (!guest_pv_has(vcpu, KVM_FEATURE_POLL_CONTROL))
 			return KVM_MSR_RET_UNSUPPORTED;
@@ -10767,152 +10700,6 @@ static void kvm_adjust_suspend_time(struct kvm_vcpu *vcpu)
 }
 #endif
 
-#ifdef CONFIG_PARAVIRT_SCHED_KVM
-static inline void kvm_vcpu_pvsched_update_vmenter(struct kvm_vcpu_arch *arch)
-{
-	u64 max_ns = 0;
-	u64 elapsed_ns = 0;
-	ktime_t expire;
-	u64 max_taskprio_ns = pvsched_max_taskprio_us * NSEC_PER_USEC;
-	u64 max_kerncs_ns = pvsched_max_kerncs_us * NSEC_PER_USEC;
-
-	arch->pv_sched.vmentry_ts = ktime_get();
-	if (!arch->pv_sched.boosted && !arch->pv_sched.throttled)
-		return;
-
-	if (arch->pv_sched.boosted) {
-		if (arch->pv_sched.boosted & KVM_PVSCHED_BOOST_KERNCS) {
-			max_ns = max_kerncs_ns;
-			elapsed_ns = arch->pv_sched.kerncs_ns;
-		} else {
-			max_ns = max_taskprio_ns;
-			elapsed_ns = arch->pv_sched.taskprio_ns;
-		}
-	} else if (arch->pv_sched.throttled) {
-		if (arch->pv_sched.throttled & KVM_PVSCHED_BOOST_KERNCS) {
-			max_ns = max_kerncs_ns;
-			elapsed_ns = arch->pv_sched.kerncs_ns;
-		} else {
-			max_ns = max_taskprio_ns;
-			elapsed_ns = arch->pv_sched.taskprio_ns;
-		}
-	}
-	WARN_ON(max_ns <= elapsed_ns);
-	expire = ktime_add_ns(arch->pv_sched.vmentry_ts, max_ns - elapsed_ns);
-	hrtimer_start(&arch->pv_sched.boost_thr_timer, expire, HRTIMER_MODE_ABS_HARD);
-	trace_kvm_pvsched_hrtimer_start(expire, &arch->pv_sched);
-}
-
-static inline void kvm_vcpu_pvsched_update_vmexit(struct kvm_vcpu_arch *arch)
-{
-	u64 delta;
-	u64 max_ns;
-	u64 elapsed_ns;
-	ktime_t now = ktime_get();
-	u64 max_kerncs_ns = pvsched_max_kerncs_us * NSEC_PER_USEC;
-	u64 max_taskprio_ns = pvsched_max_taskprio_us * NSEC_PER_USEC;
-
-	hrtimer_cancel(&arch->pv_sched.boost_thr_timer);
-
-	delta = ktime_sub_ns(now, arch->pv_sched.vmentry_ts);
-	if (arch->pv_sched.boosted) {
-		u8 thr_type;
-
-		arch->pv_sched.taskprio_ns += delta;
-		if (arch->pv_sched.boosted & KVM_PVSCHED_BOOST_KERNCS) {
-			elapsed_ns = arch->pv_sched.kerncs_ns += delta;
-			max_ns = max_kerncs_ns;
-			thr_type = KVM_PVSCHED_BOOST_KERNCS;
-		} else {
-			elapsed_ns = arch->pv_sched.taskprio_ns;
-			max_ns = max_taskprio_ns;
-			thr_type = KVM_PVSCHED_BOOST_TASKPRIO;
-		}
-		if (elapsed_ns >= max_ns) {
-			trace_kvm_pvsched_throttled(&arch->pv_sched, elapsed_ns, max_ns);
-			arch->pv_sched.throttled = thr_type;
-			arch->pv_sched.boosted = 0;
-			arch->pv_sched.kerncs_ns = arch->pv_sched.taskprio_ns = 0;
-		}
-	} else if (arch->pv_sched.throttled) {
-		if (arch->pv_sched.throttled & KVM_PVSCHED_BOOST_KERNCS) {
-			elapsed_ns = arch->pv_sched.kerncs_ns += delta;
-			max_ns = max_kerncs_ns;
-		} else {
-			elapsed_ns = arch->pv_sched.taskprio_ns += delta;
-			max_ns = max_taskprio_ns;
-		}
-
-		if (elapsed_ns >= max_ns) {
-			trace_kvm_pvsched_unthrottled(&arch->pv_sched, elapsed_ns, max_ns);
-			arch->pv_sched.throttled = 0;
-			arch->pv_sched.kerncs_ns = arch->pv_sched.taskprio_ns = 0;
-		}
-	}
-}
-
-/*
- * Update the host area of PV_SCHED with the vcpu task sched parameters
- * so that guest can utilize it if needed.
- */
-static void record_vcpu_pv_sched(struct kvm_vcpu *vcpu)
-{
-	union vcpu_sched_attr *attr = &vcpu->arch.pv_sched.attr;
-	if (!kvm_arch_vcpu_pv_sched_enabled(&vcpu->arch))
-		return;
-
-	trace_kvm_pvsched_schedattr(1, attr);
-
-	pagefault_disable();
-	kvm_write_guest_offset_cached(vcpu->kvm, &vcpu->arch.pv_sched.data,
-		&vcpu->arch.pv_sched.attr, PV_SCHEDATTR_HOST_OFFSET, sizeof(union vcpu_sched_attr));
-	pagefault_enable();
-}
-
-static inline void kvm_vcpu_do_pv_sched(struct kvm_vcpu *vcpu)
-{
-	if (!kvm_vcpu_sched_enabled(vcpu))
-		return;
-
-	kvm_vcpu_pvsched_update_vmexit(&vcpu->arch);
-
-	if (kvm_cpu_has_pending_timer(vcpu) || kvm_cpu_has_interrupt(vcpu))
-		kvm_vcpu_boost(vcpu, PVSCHED_KERNCS_BOOST_IRQ);
-	else {
-		union vcpu_sched_attr attr;
-
-		if (kvm_read_guest_offset_cached(vcpu->kvm, &vcpu->arch.pv_sched.data,
-					&attr, PV_SCHEDATTR_GUEST_OFFSET, sizeof(attr)))
-			return;
-		trace_kvm_pvsched_schedattr(2, &attr);
-		kvm_vcpu_set_sched(vcpu, attr);
-	}
-}
-
-static void kvm_vcpu_pv_sched_init(struct kvm_vcpu *vcpu)
-{
-	kvm_arch_vcpu_set_kerncs_prio(&vcpu->arch, VCPU_KERN_CS_PRIO);
-	kvm_arch_vcpu_set_kerncs_policy(&vcpu->arch, VCPU_KERN_CS_POLICY);
-	kvm_arch_vcpu_set_default_sched_attr(&vcpu->arch, kvm_vcpu_get_sched(vcpu));
-
-	hrtimer_init(&vcpu->arch.pv_sched.boost_thr_timer, CLOCK_MONOTONIC, HRTIMER_MODE_ABS_HARD);
-	vcpu->arch.pv_sched.boost_thr_timer.function = boost_throttle_timer_fn;
-}
-
-static void kvm_vcpu_pv_sched_fini(struct kvm_vcpu *vcpu)
-{
-	hrtimer_cancel(&vcpu->arch.pv_sched.boost_thr_timer);
-}
-#else
-static inline void record_vcpu_pv_sched(struct kvm_vcpu *vcpu) { }
-static inline void kvm_vcpu_do_pv_sched(struct kvm_vcpu *vcpu) { }
-static inline void kvm_vcpu_pv_sched_init(struct kvm_vcpu *vcpu) { }
-static inline void kvm_vcpu_pv_sched_fini(struct kvm_vcpu *vcpu) { }
-
-static inline void kvm_vcpu_pvsched_update_vmenter(struct kvm_vcpu_arch *arch) { }
-static inline void kvm_vcpu_pvsched_update_vmexit(struct kvm_vcpu_arch *arch) { }
-#endif
-
 /*
  * Called within kvm->srcu read side.
  * Returns 1 to let vcpu_run() continue the guest execution loop without
@@ -11011,10 +10798,6 @@ static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
 		}
 		if (kvm_check_request(KVM_REQ_STEAL_UPDATE, vcpu))
 			record_steal_time(vcpu);
-
-		if (kvm_check_request(KVM_REQ_VCPU_PV_SCHED, vcpu))
-			record_vcpu_pv_sched(vcpu);
-
 #ifdef CONFIG_KVM_SMM
 		if (kvm_check_request(KVM_REQ_SMI, vcpu))
 			process_smi(vcpu);
@@ -11191,8 +10974,6 @@ static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
 		set_debugreg(0, 7);
 	}
 
-	kvm_vcpu_pvsched_update_vmenter(&vcpu->arch);
-
 	/*
 	 * Refresh the host DEBUGCTL snapshot after disabling IRQs, as DEBUGCTL
 	 * can be modified in IRQ context, e.g. via SMP function calls.  Inform
@@ -11309,9 +11090,6 @@ static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
 	guest_timing_exit_irqoff();
 
 	local_irq_enable();
-
-	kvm_vcpu_do_pv_sched(vcpu);
-
 	preempt_enable();
 
 	kvm_vcpu_srcu_read_lock(vcpu);
@@ -11577,7 +11355,7 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
 
 	kvm_vcpu_srcu_read_lock(vcpu);
 	if (unlikely(vcpu->arch.mp_state == KVM_MP_STATE_UNINITIALIZED)) {
-		if (kvm_run->immediate_exit) {
+		if (!vcpu->wants_to_run) {
 			r = -EINTR;
 			goto out;
 		}
@@ -11655,7 +11433,7 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
 		WARN_ON_ONCE(vcpu->mmio_needed);
 	}
 
-	if (kvm_run->immediate_exit) {
+	if (!vcpu->wants_to_run) {
 		r = -EINTR;
 		goto out;
 	}
@@ -12408,8 +12186,6 @@ int kvm_arch_vcpu_create(struct kvm_vcpu *vcpu)
 	if (r)
 		goto free_guest_fpu;
 
-	kvm_vcpu_pv_sched_init(vcpu);
-
 	vcpu->arch.arch_capabilities = kvm_get_arch_capabilities();
 	vcpu->arch.msr_platform_info = MSR_PLATFORM_INFO_CPUID_FAULT;
 	kvm_xen_init_vcpu(vcpu);
@@ -12483,8 +12259,6 @@ void kvm_arch_vcpu_destroy(struct kvm_vcpu *vcpu)
 	kvfree(vcpu->arch.cpuid_entries);
 	if (!lapic_in_kernel(vcpu))
 		static_branch_dec(&kvm_has_noapic_vcpu);
-
-	kvm_vcpu_pv_sched_fini(vcpu);
 }
 
 void kvm_vcpu_reset(struct kvm_vcpu *vcpu, bool init_event)

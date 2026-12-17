@@ -12,11 +12,12 @@
 #include "hpal_events.h"
 #include "utils.h"
 
-int mausb_send_in_data_msg(struct mausb_device *dev, struct mausb_event *event)
+int mausb_send_in_data_msg(struct mausb_device *dev, struct mausb_event *event,
+			   struct mausb_urb_ctx *urb_ctx)
 {
 	struct mausb_kvec_data_wrapper data_to_send;
 	struct kvec kvec[2];
-	struct urb *urb   = (struct urb *)(event->data.urb);
+	struct urb *urb   = urb_ctx->urb;
 	bool setup_packet = (usb_endpoint_xfer_control(&urb->ep->desc) &&
 			     urb->setup_packet);
 	u32 kvec_num = setup_packet ? 2 : 1;
@@ -42,15 +43,26 @@ int mausb_send_in_data_msg(struct mausb_device *dev, struct mausb_event *event)
 }
 
 void mausb_receive_in_data(struct mausb_event *event,
-			   struct mausb_urb_ctx *urb_ctx)
+			   struct mausb_urb_ctx *urb_ctx,
+			   struct ma_usb_hdr_common *common_hdr)
 {
 	struct urb *urb = urb_ctx->urb;
-	struct mausb_data_iter *iterator     = &urb_ctx->iterator;
-	struct ma_usb_hdr_common *common_hdr =
-			(struct ma_usb_hdr_common *)event->data.recv_buf;
+	struct mausb_data_iter *iterator = &urb_ctx->iterator;
 	void *buffer;
-	u32 payload_size = common_hdr->length - MAUSB_TRANSFER_HDR_SIZE;
+	u32 payload_size;
 	u32 data_written = 0;
+	u32 rem_transfer_size;
+
+	if (!common_hdr || common_hdr->length < MAUSB_TRANSFER_HDR_SIZE) {
+		dev_err_ratelimited(mausb_host_dev.this_device,
+				    "Data response too short: %u",
+				    common_hdr ? common_hdr->length : 0);
+		if (event->data.transfer_eot)
+			mausb_complete_request(urb_ctx->dev, urb, 0, -EPROTO);
+		return;
+	}
+
+	payload_size = common_hdr->length - MAUSB_TRANSFER_HDR_SIZE;
 
 	buffer = shift_ptr(common_hdr, MAUSB_TRANSFER_HDR_SIZE);
 	data_written = mausb_data_iterator_write(iterator, buffer,
@@ -59,14 +71,23 @@ void mausb_receive_in_data(struct mausb_event *event,
 	dev_vdbg(mausb_host_dev.this_device, "data_written=%d, payload_size=%d",
 		 data_written, payload_size);
 
-	event->data.rem_transfer_size -= data_written;
+	rem_transfer_size = READ_ONCE(event->data.rem_transfer_size);
+
+	if (rem_transfer_size >= data_written)
+		rem_transfer_size -= data_written;
+	else
+		rem_transfer_size = 0;
+	event->data.rem_transfer_size = rem_transfer_size;
 
 	if (event->data.transfer_eot) {
+		u32 transfer_size = READ_ONCE(event->data.transfer_size);
+		u32 actual_length = 0;
+
 		dev_vdbg(mausb_host_dev.this_device, "transfer_size=%d, rem_transfer_size=%d, status=%d",
-			 event->data.transfer_size,
-			 event->data.rem_transfer_size, event->status);
-		mausb_complete_request(urb, event->data.transfer_size -
-				       event->data.rem_transfer_size,
+			 transfer_size, rem_transfer_size, event->status);
+		if (transfer_size >= rem_transfer_size)
+			actual_length = transfer_size - rem_transfer_size;
+		mausb_complete_request(urb_ctx->dev, urb, actual_length,
 				       event->status);
 	}
 }
@@ -85,11 +106,12 @@ mausb_init_data_out_header_chunk(struct ma_usb_hdr_common *common_hdr,
 }
 
 static int mausb_init_control_data_chunk(struct mausb_event *event,
+					 struct urb *urb,
 					 struct list_head *chunks_list,
 					 u32 *num_of_data_chunks)
 {
 	int status;
-	void *buffer = ((struct urb *)event->data.urb)->setup_packet;
+	void *buffer = urb->setup_packet;
 
 	if (!event->data.first_control_packet)
 		return 0;
@@ -105,7 +127,7 @@ static int mausb_init_control_data_chunk(struct mausb_event *event,
 static int
 mausb_prepare_transfer_packet(struct mausb_kvec_data_wrapper *wrapper,
 			      struct mausb_event *event,
-			      struct mausb_data_iter *iterator)
+			      struct mausb_urb_ctx *urb_ctx)
 {
 	u32 num_of_data_chunks		= 0;
 	u32 num_of_payload_data_chunks	= 0;
@@ -129,7 +151,7 @@ mausb_prepare_transfer_packet(struct mausb_kvec_data_wrapper *wrapper,
 	 * Initialize data chunk for MAUSB control setup packet and
 	 * add it to chunks list
 	 */
-	if (mausb_init_control_data_chunk(event, &chunks_list,
+	if (mausb_init_control_data_chunk(event, urb_ctx->urb, &chunks_list,
 					  &num_of_data_chunks) < 0) {
 		status = -ENOMEM;
 		goto cleanup_data_chunks;
@@ -143,7 +165,7 @@ mausb_prepare_transfer_packet(struct mausb_kvec_data_wrapper *wrapper,
 			 (event->data.first_control_packet ?
 			  MAUSB_CONTROL_SETUP_SIZE : 0);
 
-	if (mausb_data_iterator_read(iterator, payload_data_size,
+	if (mausb_data_iterator_read(&urb_ctx->iterator, payload_data_size,
 				     &payload_data_chunks,
 				     &num_of_payload_data_chunks) < 0) {
 		status = -ENOMEM;
@@ -172,8 +194,7 @@ int mausb_send_out_data_msg(struct mausb_device *dev, struct mausb_event *event,
 	struct mausb_kvec_data_wrapper data;
 	enum mausb_channel channel;
 
-	status = mausb_prepare_transfer_packet(&data, event,
-					       &urb_ctx->iterator);
+	status = mausb_prepare_transfer_packet(&data, event, urb_ctx);
 	if (status < 0) {
 		dev_err(mausb_host_dev.this_device, "Failed to prepare transfer packet");
 		return status;
@@ -197,8 +218,14 @@ void mausb_receive_out_data(struct mausb_event *event,
 		 event->status);
 
 	if (event->data.transfer_eot) {
-		mausb_complete_request(urb, urb->transfer_buffer_length -
-				       event->data.rem_transfer_size,
+		u32 rem_transfer_size =
+			READ_ONCE(event->data.rem_transfer_size);
+		u32 actual_length = 0;
+
+		if (urb->transfer_buffer_length >= rem_transfer_size)
+			actual_length = urb->transfer_buffer_length -
+					rem_transfer_size;
+		mausb_complete_request(urb_ctx->dev, urb, actual_length,
 				       event->status);
 	}
 }
@@ -225,7 +252,8 @@ __mausb_isoch_prepare_read_size_block(struct ma_usb_hdr_isochreadsizeblock_std *
 	return sizeof(struct ma_usb_hdr_isochreadsizeblock_std);
 }
 
-int mausb_send_isoch_in_msg(struct mausb_device *dev, struct mausb_event *event)
+int mausb_send_isoch_in_msg(struct mausb_device *dev, struct mausb_event *event,
+			    struct mausb_urb_ctx *urb_ctx)
 {
 	u32 read_size_block_length = 0;
 	struct mausb_kvec_data_wrapper data_to_send;
@@ -234,7 +262,7 @@ int mausb_send_isoch_in_msg(struct mausb_device *dev, struct mausb_event *event)
 	struct ma_usb_hdr_isochreadsizeblock_std isoch_readsize_block;
 	struct ma_usb_hdr_common *hdr =
 				(struct ma_usb_hdr_common *)event->data.hdr;
-	struct urb *urb = (struct urb *)event->data.urb;
+	struct urb *urb = urb_ctx->urb;
 	enum mausb_channel channel;
 
 	data_to_send.kvec_num	= 0;
@@ -345,7 +373,7 @@ static void __mausb_process_in_isoch_std_resp(struct mausb_event *event,
 		shift_ptr(data_block_hdr, hdr->data.headers *
 			  sizeof(struct ma_usb_hdr_isochdatablock_std));
 	u8 *end_of_packet = shift_ptr(hdr, hdr->length);
-	struct urb *urb = (struct urb *)event->data.urb;
+	struct urb *urb = urb_ctx->urb;
 	int i;
 
 	if (isoch_data >= end_of_packet) {
@@ -397,12 +425,20 @@ static void __mausb_process_in_isoch_std_resp(struct mausb_event *event,
 
 void mausb_receive_isoch_in_data(struct mausb_device *dev,
 				 struct mausb_event *event,
-				 struct mausb_urb_ctx *urb_ctx)
+				 struct mausb_urb_ctx *urb_ctx,
+				 struct ma_usb_hdr_common *common_hdr)
 {
-	struct ma_usb_hdr_common *common_hdr =
-			(struct ma_usb_hdr_common *)event->data.recv_buf;
-	struct ma_usb_hdr_transfer *transfer_hdr =
-					mausb_get_data_transfer_hdr(common_hdr);
+	struct ma_usb_hdr_transfer *transfer_hdr;
+
+	if (!common_hdr ||
+	    common_hdr->length < mausb_isoch_hdr_min_len(common_hdr)) {
+		dev_err_ratelimited(mausb_host_dev.this_device,
+				    "Isoch response too short: %u",
+				    common_hdr ? common_hdr->length : 0);
+		return;
+	}
+
+	transfer_hdr = mausb_get_data_transfer_hdr(common_hdr);
 
 	if (!(common_hdr->data.i_flags & MA_USB_DATA_IFLAGS_FMT_MASK)) {
 		/* Short ISO headers response */
@@ -433,7 +469,7 @@ __mausb_calculate_isoch_common_header_size(u32 num_of_segments)
 static struct ma_usb_hdr_common *
 __mausb_create_isoch_out_transfer_packet(struct mausb_event *event,
 					 struct mausb_urb_ctx *urb_ctx,
-					 u16 payload_size, u32 seq_n,
+					 u32 payload_size, u32 seq_n,
 					 u32 start_of_segments,
 					 u32 number_of_segments)
 {
@@ -441,14 +477,26 @@ __mausb_create_isoch_out_transfer_packet(struct mausb_event *event,
 	struct ma_usb_hdr_isochtransfer		 *hdr_isochtransfer;
 	struct ma_usb_hdr_isochdatablock_std	 *isoc_header_std;
 	struct ma_usb_hdr_isochtransfer_optional *hdr_opt_isochtransfer;
-	struct urb *urb = (struct urb *)event->data.urb;
+	struct urb *urb = urb_ctx->urb;
 	void *isoc_headers = NULL;
 	u32 length;
-	u16 i;
+	u32 i;
 	unsigned long block_length;
-	u32 number_of_packets = (u32)event->data.isoch_seg_num;
-	u32 size_of_request =
+	u32 number_of_packets;
+	u32 size_of_request;
+
+	if (urb->number_of_packets <= 0 || urb->number_of_packets > 0xfff)
+		return NULL;
+	number_of_packets = (u32)urb->number_of_packets;
+
+	if (start_of_segments > number_of_packets ||
+	    number_of_segments > number_of_packets - start_of_segments)
+		return NULL;
+
+	size_of_request =
 		__mausb_calculate_isoch_common_header_size(number_of_segments);
+	if (payload_size > U16_MAX || size_of_request > U16_MAX - payload_size)
+		return NULL;
 
 	hdr = kzalloc(size_of_request, GFP_KERNEL);
 	if (!hdr)
@@ -465,7 +513,7 @@ __mausb_create_isoch_out_transfer_packet(struct mausb_event *event,
 
 	isoc_headers = shift_ptr(hdr, MAUSB_ISOCH_TRANSFER_HDR_SIZE);
 
-	for (i = (u16)start_of_segments;
+	for (i = start_of_segments;
 	     i < number_of_segments + start_of_segments; ++i) {
 		block_length = i < number_of_packets - 1 ?
 			urb->iso_frame_desc[i + 1].offset -
@@ -503,7 +551,7 @@ __mausb_create_isoch_out_transfer_packet(struct mausb_event *event,
 	hdr_opt_isochtransfer->timestamp = MA_USB_TRANSFER_RESERVED;
 	hdr_opt_isochtransfer->mtd	 = MA_USB_TRANSFER_RESERVED;
 
-	hdr->length = (u16)length + payload_size;
+	hdr->length = (u16)(length + payload_size);
 
 	return hdr;
 }
@@ -526,14 +574,14 @@ mausb_init_isoch_out_header_chunk(struct ma_usb_hdr_common *common_hdr,
 
 static
 int mausb_prepare_isoch_out_transfer_packet(struct ma_usb_hdr_common *hdr,
-					    struct mausb_event *event,
 					    struct mausb_urb_ctx *urb_ctx,
+					    u32 number_of_segments,
 					    struct mausb_kvec_data_wrapper *
 					    result_data_wrapper)
 {
 	u32 num_of_data_chunks	       = 0;
 	u32 num_of_payload_data_chunks = 0;
-	u32 segment_number	       = event->data.isoch_seg_num;
+	u32 header_size;
 	u32 payload_data_size;
 	struct list_head chunks_list;
 	struct list_head payload_data_chunks;
@@ -544,15 +592,20 @@ int mausb_prepare_isoch_out_transfer_packet(struct ma_usb_hdr_common *hdr,
 	/* Initialize data chunk for MAUSB header and add it to chunks list */
 	if (mausb_init_isoch_out_header_chunk(hdr, &chunks_list,
 					      &num_of_data_chunks,
-					      segment_number) < 0) {
+					      number_of_segments) < 0) {
 		status = -ENOMEM;
 		goto cleanup_data_chunks;
 	}
 
 	/* Get data chunks for data payload to send */
 	INIT_LIST_HEAD(&payload_data_chunks);
-	payload_data_size = hdr->length -
-		__mausb_calculate_isoch_common_header_size(segment_number);
+	header_size =
+		__mausb_calculate_isoch_common_header_size(number_of_segments);
+	if (hdr->length < header_size) {
+		status = -EINVAL;
+		goto cleanup_data_chunks;
+	}
+	payload_data_size = hdr->length - header_size;
 
 	if (mausb_data_iterator_read(&urb_ctx->iterator, payload_data_size,
 				     &payload_data_chunks,
@@ -592,7 +645,7 @@ static int mausb_create_and_send_isoch_transfer_req(struct mausb_device *dev,
 	enum mausb_channel channel;
 
 	hdr = __mausb_create_isoch_out_transfer_packet(event, urb_ctx,
-						       (u16)payload_size,
+						       payload_size,
 						       *seq_n,
 						       start_of_segments,
 						       number_of_segments);
@@ -602,7 +655,8 @@ static int mausb_create_and_send_isoch_transfer_req(struct mausb_device *dev,
 	}
 	*seq_n = (*seq_n + 1) % (MA_USB_TRANSFER_SEQN_MAX + 1);
 
-	status = mausb_prepare_isoch_out_transfer_packet(hdr, event, urb_ctx,
+	status = mausb_prepare_isoch_out_transfer_packet(hdr, urb_ctx,
+							 number_of_segments,
 							 &data_to_send);
 	if (status < 0) {
 		dev_alert(mausb_host_dev.this_device, "Failed to prepare transfer packet");
@@ -648,13 +702,16 @@ int mausb_send_isoch_out_msg(struct mausb_device *ma_dev,
 {
 	u32   starting_segments = 0;
 	u32   rem_transfer_buf  = MAX_ISOCH_ASAP_PACKET_SIZE;
-	struct urb *urb = (struct urb *)mausb_event->data.urb;
+	struct urb *urb = urb_ctx->urb;
 	u32 number_of_packets = (u32)urb->number_of_packets;
 	u32 payload_size   = 0;
 	u32 chunk_size;
 	u32 seq_n	   = 0;
 	int status;
 	u32 i;
+
+	if (urb->number_of_packets <= 0)
+		return -EINVAL;
 
 	for (i = 0; i < number_of_packets; ++i) {
 		if (i < number_of_packets - 1)
@@ -698,9 +755,10 @@ int mausb_send_isoch_out_msg(struct mausb_device *ma_dev,
 	return 0;
 }
 
-void mausb_receive_isoch_out(struct mausb_event *event)
+void mausb_receive_isoch_out(struct mausb_event *event,
+			     struct mausb_urb_ctx *urb_ctx)
 {
-	struct urb *urb = (struct urb *)event->data.urb;
+	struct urb *urb = urb_ctx->urb;
 	u16 i;
 
 	dev_vdbg(mausb_host_dev.this_device, "transfer_size=%d, rem_transfer_size=%d, status=%d",
@@ -710,5 +768,6 @@ void mausb_receive_isoch_out(struct mausb_event *event)
 	for (i = 0; i < urb->number_of_packets; ++i)
 		urb->iso_frame_desc[i].status = event->status;
 
-	mausb_complete_request(urb, event->data.payload_size, event->status);
+	mausb_complete_request(urb_ctx->dev, urb, event->data.payload_size,
+			       event->status);
 }
