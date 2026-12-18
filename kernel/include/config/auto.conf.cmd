@@ -741,6 +741,7 @@ deps_config := \
 	drivers/gpu/drm/omapdrm/Kconfig \
 	drivers/gpu/drm/sun4i/Kconfig \
 	drivers/gpu/drm/renesas/shmobile/Kconfig \
+	drivers/gpu/drm/renesas/rz-du/Kconfig \
 	drivers/gpu/drm/renesas/rcar-du/Kconfig \
 	drivers/gpu/drm/renesas/Kconfig \
 	drivers/gpu/drm/atmel-hlcdc/Kconfig \
@@ -1586,7 +1587,7 @@ include/config/auto.conf: $(deps_config)
 ifneq "$(ARCH)" "x86"
 include/config/auto.conf: FORCE
 endif
-ifneq "$(KERNELVERSION)" "6.6.147"
+ifneq "$(KERNELVERSION)" "6.6.156"
 include/config/auto.conf: FORCE
 endif
 ifneq "$(CC)" "gcc"
@@ -1598,7 +1599,7 @@ endif
 ifneq "$(srctree)" "."
 include/config/auto.conf: FORCE
 endif
-ifneq "$(CC_VERSION_TEXT)" "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0"
+ifneq "$(CC_VERSION_TEXT)" "gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0"
 include/config/auto.conf: FORCE
 endif
 ifneq "$(NM)" "nm"

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 /*
- * Copyright (C) 2010-2014, 2018-2023 Intel Corporation
+ * Copyright (C) 2010-2014, 2018-2023, 2026 Intel Corporation
  * Copyright (C) 2013-2014 Intel Mobile Communications GmbH
  * Copyright (C) 2016-2017 Intel Deutschland GmbH
  */
@@ -58,8 +58,12 @@ static int iwl_tm_validate_reg_ops(struct iwl_tm_data *data_in)
 		return -EINVAL;
 
 	request = (struct iwl_tm_regs_request *)(data_in->data);
-	request_size = sizeof(struct iwl_tm_regs_request) +
-		       request->num * sizeof(struct iwl_tm_reg_op);
+
+	if (request->num > (U32_MAX - sizeof(*request)) /
+				      sizeof(struct iwl_tm_reg_op))
+		return -EINVAL;
+
+	request_size = struct_size(request, reg_ops, request->num);
 	if (data_in->len < request_size)
 		return -EINVAL;
 
@@ -281,11 +285,6 @@ static int iwl_tm_validate_rx_hdrs_mode_req(struct iwl_tm_data *data_in)
 	    (data_in->len < sizeof(struct iwl_xvt_rx_hdrs_mode_request)))
 		return -EINVAL;
 
-	return 0;
-}
-
-static int iwl_tm_validate_get_chip_id(struct iwl_trans *trans)
-{
 	return 0;
 }
 
@@ -659,11 +658,13 @@ static int iwl_tm_gnl_cmd_execute(struct iwl_tm_gnl_cmd *cmd_data)
 	struct iwl_tm_gnl_dev *dev;
 	bool common_op = false;
 	int ret = 0;
+
 	mutex_lock(&dev_list_mtx);
 	dev = iwl_tm_gnl_get_dev(cmd_data->dev_name);
-	mutex_unlock(&dev_list_mtx);
-	if (!dev)
-		return -ENODEV;
+	if (!dev) {
+		ret = -ENODEV;
+		goto unlock;
+	}
 
 	IWL_DEBUG_INFO(dev->trans, "%s cmd=0x%X\n", __func__, cmd_data->cmd);
 	switch (cmd_data->cmd) {
@@ -720,10 +721,6 @@ static int iwl_tm_gnl_cmd_execute(struct iwl_tm_gnl_cmd *cmd_data)
 		common_op = true;
 		break;
 #endif
-	case IWL_XVT_CMD_GET_CHIP_ID:
-		ret = iwl_tm_validate_get_chip_id(dev->trans);
-		break;
-
 	case IWL_TM_USER_CMD_GET_SIL_STEP:
 		ret = iwl_tm_gnl_get_sil_step(dev->trans, &cmd_data->data_out);
 		common_op = true;
@@ -753,7 +750,7 @@ static int iwl_tm_gnl_cmd_execute(struct iwl_tm_gnl_cmd *cmd_data)
 
 	if (ret) {
 		IWL_ERR(dev->trans, "%s Error=%d\n", __func__, ret);
-		return ret;
+		goto unlock;
 	}
 
 	if (!common_op)
@@ -765,6 +762,8 @@ static int iwl_tm_gnl_cmd_execute(struct iwl_tm_gnl_cmd *cmd_data)
 		IWL_ERR(dev->trans, "%s ret=%d\n", __func__, ret);
 	else
 		IWL_DEBUG_INFO(dev->trans, "%s ended Ok\n", __func__);
+unlock:
+	mutex_unlock(&dev_list_mtx);
 	return ret;
 }
 
@@ -842,9 +841,10 @@ static int iwl_tm_gnl_command_dump(struct iwl_tm_gnl_cmd *cmd_data)
 
 	mutex_lock(&dev_list_mtx);
 	dev = iwl_tm_gnl_get_dev(cmd_data->dev_name);
-	mutex_unlock(&dev_list_mtx);
-	if (!dev)
-		return -ENODEV;
+	if (!dev) {
+		ret = -ENODEV;
+		goto unlock;
+	}
 
 	switch (cmd_data->cmd) {
 
@@ -859,9 +859,12 @@ static int iwl_tm_gnl_command_dump(struct iwl_tm_gnl_cmd *cmd_data)
 		break;
 
 	default:
-		return -EOPNOTSUPP;
+		ret = -EOPNOTSUPP;
+		break;
 	}
 
+unlock:
+	mutex_unlock(&dev_list_mtx);
 	return ret;
 }
 
@@ -1065,21 +1068,22 @@ static int iwl_tm_gnl_cmd_subscribe(struct sk_buff *skb, struct genl_info *info)
  */
 static const struct genl_ops iwl_tm_gnl_ops[] = {
 	{
-	  .cmd = IWL_TM_GNL_CMD_EXECUTE,
+		.cmd = IWL_TM_GNL_CMD_EXECUTE,
 #if LINUX_VERSION_IS_GEQ(5,2,0)
-	  .validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
 #endif
 
-	  .doit = iwl_tm_gnl_cmd_do,
-	  .dumpit = iwl_tm_gnl_dump,
-	  .done = iwl_tm_gnl_done,
+		.doit = iwl_tm_gnl_cmd_do,
+		.flags = GENL_UNS_ADMIN_PERM,
+		.dumpit = iwl_tm_gnl_dump,
+		.done = iwl_tm_gnl_done,
 	},
 	{
 		.cmd = IWL_TM_GNL_CMD_SUBSCRIBE_EVENTS,
 #if LINUX_VERSION_IS_GEQ(5,2,0)
 		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
 #endif
-
+		.flags = GENL_UNS_ADMIN_PERM,
 		.doit = iwl_tm_gnl_cmd_subscribe,
 	},
 };

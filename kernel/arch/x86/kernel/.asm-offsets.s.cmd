@@ -173,7 +173,6 @@ deps_arch/x86/kernel/asm-offsets.s := \
     $(wildcard include/config/PREEMPT_COUNT) \
     $(wildcard include/config/DEBUG_PREEMPT) \
     $(wildcard include/config/TRACE_PREEMPT_TOGGLE) \
-    $(wildcard include/config/PARAVIRT_SCHED) \
     $(wildcard include/config/PREEMPT_NOTIFIERS) \
   include/linux/cleanup.h \
   arch/x86/include/asm/preempt.h \
@@ -506,6 +505,7 @@ deps_arch/x86/kernel/asm-offsets.s := \
   include/linux/list_nulls.h \
   include/linux/seqlock.h \
     $(wildcard include/config/GCC_VERSION) \
+    $(wildcard include/config/UBSAN_ALIGNMENT) \
   include/linux/mutex.h \
     $(wildcard include/config/MUTEX_SPIN_ON_OWNER) \
     $(wildcard include/config/DEBUG_MUTEXES) \
@@ -1004,6 +1004,7 @@ deps_arch/x86/kernel/asm-offsets.s := \
     $(wildcard include/config/X86_DEBUG_FPU) \
   arch/x86/include/asm/coco.h \
   include/asm-generic/pgtable_uffd.h \
+    $(wildcard include/config/PTE_MARKER_UFFD_WP) \
   include/linux/page_table_check.h \
   arch/x86/include/asm/pgtable_64.h \
   arch/x86/include/asm/fixmap.h \

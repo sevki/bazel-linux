@@ -8,6 +8,7 @@
 #define __MTK_CMDQ_MAILBOX_H__
 
 #include <linux/clk.h>
+#include <linux/kref.h>
 #include <linux/mailbox_controller.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
@@ -85,6 +86,10 @@ struct cmdq_pkt {
 	void			*cl;
 	bool			loop;
 	void			*sec_data;
+	struct completion	done; /* embedded completion for this command */
+	bool			managed; /* true for heap-allocated kref-tracked packets */
+	struct kref		ref;     /* lifetime ref; initialized by cmdq_pkt_create */
+	struct device		*ref_dev; /* DMA device; set by cmdq_pkt_create */
 };
 
 struct cmdq_thread {
@@ -93,6 +98,8 @@ struct cmdq_thread {
 	struct list_head	task_busy_list;
 	u32			priority;
 };
+
+struct cmdq_dump;
 
 struct cmdq {
 	struct mbox_controller	mbox;
@@ -103,6 +110,7 @@ struct cmdq {
 	struct cmdq_thread	*thread;
 	struct clk_bulk_data	clocks[CMDQ_GCE_NUM_MAX];
 	bool			suspended;
+	struct cmdq_dump	*dump;	/* GCE thread dump, may be NULL */
 };
 
 struct cmdq_task {
@@ -113,6 +121,16 @@ struct cmdq_task {
 	struct cmdq_pkt		*pkt; /* the packet sent from mailbox client */
 };
 
+/**
+ * cmdq_get_shift_pa() - get the shift bits of physical address
+ * @chan: mailbox channel
+ *
+ * GCE can only fetch the command buffer address from a 32-bit register.
+ * Some SOCs support more than 32-bit command buffer address for GCE, which
+ * requires some shift bits to make the address fit into the 32-bit register.
+ *
+ * Return: the shift bits of physical address
+ */
 u8 cmdq_get_shift_pa(struct mbox_chan *chan);
 dma_addr_t cmdq_get_offset_pa(struct mbox_chan *chan);
 bool cmdq_addr_need_offset(struct mbox_chan *chan, dma_addr_t addr);

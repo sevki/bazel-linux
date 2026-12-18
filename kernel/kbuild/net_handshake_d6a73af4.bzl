@@ -771,6 +771,7 @@ def kbuild_net_handshake_d6a73af4():
             "include/net/sock_reuseport.h",
             "include/net/strparser.h",
             "include/net/tcp.h",
+            "include/net/tcp_ao.h",
             "include/net/tcp_states.h",
             "include/net/timewait_sock.h",
             "include/net/tls.h",

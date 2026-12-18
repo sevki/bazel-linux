@@ -20,11 +20,13 @@ static int mausb_mgmt_msg_received_event(struct mausb_event *event,
 
 	dev_vdbg(mausb_host_dev.this_device, "channel=%d, type=%d", channel,
 		 hdr->type);
-	if (hdr->length <= MAUSB_MAX_MGMT_SIZE) {
+	if (hdr->length >= sizeof(*hdr) && hdr->length <= MAUSB_MAX_MGMT_SIZE) {
 		event->type = MAUSB_EVENT_TYPE_RECEIVED_MGMT_MSG;
 		memcpy(event->mgmt.mgmt_hdr.hdr, hdr, hdr->length);
 	} else {
-		dev_err(mausb_host_dev.this_device, "MGMT message to long, failed to copy");
+		dev_err_ratelimited(mausb_host_dev.this_device,
+				    "Invalid MGMT message length: %u",
+				    hdr->length);
 		status = -EINVAL;
 	}
 
@@ -32,15 +34,27 @@ static int mausb_mgmt_msg_received_event(struct mausb_event *event,
 	return status;
 }
 
-static int mausb_data_msg_received_event(struct mausb_event *event,
+static int mausb_data_msg_received_event(struct mausb_device *dev,
+					 struct mausb_event *event,
 					 struct ma_usb_hdr_common *hdr,
 					 enum mausb_channel channel)
 {
+	u32 id;
+	int ret;
+
+	if (mausb_isoch_transfer(hdr) ||
+	    hdr->length < MAUSB_TRANSFER_HDR_SIZE) {
+		dev_err_ratelimited(mausb_host_dev.this_device,
+				    "Invalid data message: type=%u t_flags=%#x length=%u",
+				    hdr->type, hdr->data.t_flags, hdr->length);
+		kfree(hdr);
+		return -EINVAL;
+	}
+
 	event->type		  = MAUSB_EVENT_TYPE_RECEIVED_DATA_MSG;
 	event->data.transfer_type = mausb_transfer_type_from_hdr(hdr);
 	event->data.device_id	  = (u16)((hdr->ssid << 8) | hdr->dev_addr);
 	event->data.ep_handle	  = hdr->handle.epv;
-	event->data.recv_buf	  = (uintptr_t)hdr;
 
 	memcpy(event->data.hdr, hdr, MAUSB_TRANSFER_HDR_SIZE);
 
@@ -51,25 +65,54 @@ static int mausb_data_msg_received_event(struct mausb_event *event,
 		       (size_t)(hdr->length - MAUSB_TRANSFER_HDR_SIZE));
 	}
 
+	/* Register last so a guessed ID cannot free hdr mid-copy. */
+	ret = mausb_register_recv_buf(dev, hdr, &id);
+	if (ret < 0) {
+		kfree(hdr);
+		return ret;
+	}
+	event->data.recv_buf = (uintptr_t)id;
+
 	return 0;
 }
 
-static int mausb_isoch_msg_received_event(struct mausb_event *event,
+static int mausb_isoch_msg_received_event(struct mausb_device *dev,
+					  struct mausb_event *event,
 					  struct ma_usb_hdr_common *hdr,
 					  enum mausb_channel channel)
 {
+	u32 id;
+	int ret;
+
+	if (!mausb_isoch_transfer(hdr) ||
+	    hdr->length < mausb_isoch_hdr_min_len(hdr)) {
+		dev_err_ratelimited(mausb_host_dev.this_device,
+				    "Invalid isoch message: type=%u t_flags=%#x length=%u",
+				    hdr->type, hdr->data.t_flags, hdr->length);
+		kfree(hdr);
+		return -EINVAL;
+	}
+
 	event->type		  = MAUSB_EVENT_TYPE_RECEIVED_DATA_MSG;
 	event->data.transfer_type = mausb_transfer_type_from_hdr(hdr);
 	event->data.device_id	  = (u16)((hdr->ssid << 8) | hdr->dev_addr);
 	event->data.ep_handle	  = hdr->handle.epv;
-	event->data.recv_buf	  = (uintptr_t)hdr;
 
 	memcpy(event->data.hdr, hdr, MAUSB_TRANSFER_HDR_SIZE);
+
+	/* Register last so a guessed ID cannot free hdr mid-copy. */
+	ret = mausb_register_recv_buf(dev, hdr, &id);
+	if (ret < 0) {
+		kfree(hdr);
+		return ret;
+	}
+	event->data.recv_buf = (uintptr_t)id;
 
 	return 0;
 }
 
-int mausb_msg_received_event(struct mausb_event *event,
+int mausb_msg_received_event(struct mausb_device *dev,
+			     struct mausb_event *event,
 			     struct ma_usb_hdr_common *hdr,
 			     enum mausb_channel channel)
 {
@@ -78,12 +121,12 @@ int mausb_msg_received_event(struct mausb_event *event,
 	if (mausb_is_management_hdr_type(hdr->type))
 		return mausb_mgmt_msg_received_event(event, hdr, channel);
 	else if (hdr->type == MA_USB_HDR_TYPE_DATA_RESP(TRANSFER))
-		return mausb_data_msg_received_event(event, hdr, channel);
+		return mausb_data_msg_received_event(dev, event, hdr, channel);
 	else if (hdr->type == MA_USB_HDR_TYPE_DATA_RESP(ISOCHTRANSFER))
-		return mausb_isoch_msg_received_event(event, hdr, channel);
+		return mausb_isoch_msg_received_event(dev, event, hdr, channel);
 
-	dev_warn(mausb_host_dev.this_device, "Unknown event type event=%d",
-		 hdr->type);
+	dev_warn_ratelimited(mausb_host_dev.this_device,
+			     "Unknown event type event=%d", hdr->type);
 	kfree(hdr);
 	return -EBADR;
 }
@@ -627,35 +670,30 @@ int mausb_cleartransfers_event_from_user(struct mausb_device *dev,
 				  event->mgmt.clear_transfers.event_id);
 }
 
-void mausb_cleanup_send_data_msg_event(struct mausb_event *event)
+void mausb_cleanup_send_data_msg_event(struct mausb_device *dev,
+				       struct mausb_event *event)
 {
-	mausb_complete_urb(event);
+	mausb_complete_urb(dev, event);
 }
 
-void mausb_cleanup_received_data_msg_event(struct mausb_event *event)
+void mausb_cleanup_received_data_msg_event(struct mausb_device *dev,
+					   struct mausb_event *event)
 {
-	mausb_release_event_resources(event);
+	mausb_release_event_resources(dev, event);
 }
 
-void mausb_cleanup_delete_data_transfer_event(struct mausb_event *event)
+void mausb_cleanup_delete_data_transfer_event(struct mausb_device *dev,
+					      struct mausb_event *event)
 {
 	struct urb *urb = (struct urb *)event->data.urb;
 	struct mausb_urb_ctx *urb_ctx;
-	int status = 0;
 
-	urb_ctx = mausb_unlink_and_delete_urb_from_tree(urb, status);
+	urb_ctx = mausb_delete_urb_from_tree(dev, urb);
 	if (!urb_ctx) {
 		dev_warn(mausb_host_dev.this_device, "Urb=%p is not in tree",
 			 urb);
 		return;
 	}
 
-	/* Deallocate urb_ctx */
-	mausb_uninit_data_iterator(&urb_ctx->iterator);
-	kfree(urb_ctx);
-
-	urb->status = -EPROTO;
-	urb->actual_length = 0;
-	atomic_dec(&urb->use_count);
-	usb_hcd_giveback_urb(urb->hcpriv, urb, urb->status);
+	mausb_complete_urb_ctx(urb_ctx, 0, -EPROTO);
 }
