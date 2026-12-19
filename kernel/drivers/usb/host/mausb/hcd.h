@@ -5,6 +5,7 @@
 #ifndef __MAUSB_HCD_H__
 #define __MAUSB_HCD_H__
 
+#include <linux/kref.h>
 #include <linux/slab.h>
 #include <linux/usb.h>
 #include <linux/usb/hcd.h>
@@ -36,7 +37,7 @@ enum mausb_device_speed {
 
 struct mausb_hcd {
 	spinlock_t	lock;	/* Protect HCD during URB processing */
-	u8		connected_ports;
+	u16		connected_ports;
 
 	struct rb_root	mausb_urbs;
 	struct hub_ctx	*hcd_ss_ctx;
@@ -59,9 +60,10 @@ struct hub_ctx {
 int mausb_host_driver_init(void);
 void mausb_host_driver_deinit(void);
 
-void mausb_port_has_changed(const enum mausb_device_type device_type,
-			    const enum mausb_device_speed device_speed,
-			    void *ma_dev);
+struct usb_hcd *mausb_port_has_changed_locked(
+		const enum mausb_device_type device_type,
+		const enum mausb_device_speed device_speed,
+		void *ma_dev);
 void mausb_hcd_disconnect(const u8 port_number,
 			  const enum mausb_device_type device_type,
 			  const enum mausb_device_speed device_speed);
@@ -128,6 +130,8 @@ struct mausb_usb_device_ctx {
 	bool		addressed;
 	void		*dev_addr;
 	struct rb_node	rb_node;
+	struct list_head endpoints; /* Protected by mhcd->lock */
+	struct kref	refcount;
 };
 
 struct mausb_endpoint_ctx {
@@ -135,17 +139,27 @@ struct mausb_endpoint_ctx {
 	u16	dev_handle;
 	void	*ma_dev;
 	struct mausb_usb_device_ctx *usb_device_ctx;
+	struct usb_host_endpoint    *ep;
+	struct list_head	    list_entry; /* Protected by mhcd->lock */
+	struct kref refcount;
 };
 
 struct mausb_urb_ctx {
 	struct urb		*urb;
+	struct mausb_device	*dev;
 	struct mausb_data_iter	iterator;
 	struct rb_node		rb_node;
 	struct work_struct	work;
+	struct kref		refcount;
+	int			giveback_status;
+	bool			giveback;
 };
 
 int mausb_hcd_create_and_add(struct device *dev);
-void mausb_hcd_urb_complete(struct urb *urb, u32 actual_length, int status);
-void mausb_clear_hcd_madev(u8 port_number);
+void mausb_hcd_urb_complete(struct mausb_device *dev, struct urb *urb,
+			    u32 actual_length, int status);
+void mausb_clear_hcd_madev(u8 port_number, struct mausb_device *ma_dev);
+struct mausb_endpoint_ctx *mausb_get_ep_ctx(struct usb_host_endpoint *ep);
+void mausb_put_ep_ctx(struct mausb_endpoint_ctx *ep_ctx);
 
 #endif /* __MAUSB_HCD_H__ */

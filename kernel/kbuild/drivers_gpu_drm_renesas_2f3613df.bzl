@@ -3,6 +3,7 @@
 
 load("//:kbuild/rules.bzl", "kbuild_spec")
 load("//:kbuild/drivers_gpu_drm_renesas_rcar_du_ddb57914.bzl", "kbuild_drivers_gpu_drm_renesas_rcar_du_ddb57914")
+load("//:kbuild/drivers_gpu_drm_renesas_rz_du_5c6f8940.bzl", "kbuild_drivers_gpu_drm_renesas_rz_du_5c6f8940")
 
 def kbuild_drivers_gpu_drm_renesas_2f3613df():
     specs = []
@@ -11,15 +12,18 @@ def kbuild_drivers_gpu_drm_renesas_2f3613df():
         out = "drivers/gpu/drm/renesas/built-in.a",
         srcs = [
             "drivers/gpu/drm/renesas/rcar-du/built-in.a",
+            "drivers/gpu/drm/renesas/rz-du/built-in.a",
         ],
         cmds = [
-            "set -e;  echo '  AR      drivers/gpu/drm/renesas/built-in.a';   trap 'rm -f drivers/gpu/drm/renesas/built-in.a; trap - HUP; kill -s HUP $$' HUP;  trap 'rm -f drivers/gpu/drm/renesas/built-in.a; trap - INT; kill -s INT $$' INT;  trap 'rm -f drivers/gpu/drm/renesas/built-in.a; trap - QUIT; kill -s QUIT $$' QUIT;  trap 'rm -f drivers/gpu/drm/renesas/built-in.a; trap - TERM; kill -s TERM $$' TERM;  trap 'rm -f drivers/gpu/drm/renesas/built-in.a; trap - PIPE; kill -s PIPE $$' PIPE; rm -f drivers/gpu/drm/renesas/built-in.a;  printf \"drivers/gpu/drm/renesas/%s \" rcar-du/built-in.a | xargs ar cDPrST drivers/gpu/drm/renesas/built-in.a; printf '%s\\n' 'savedcmd_drivers/gpu/drm/renesas/built-in.a := rm -f drivers/gpu/drm/renesas/built-in.a;  printf \"drivers/gpu/drm/renesas/%s \" rcar-du/built-in.a | xargs ar cDPrST drivers/gpu/drm/renesas/built-in.a' > drivers/gpu/drm/renesas/.built-in.a.cmd",
+            "set -e;  echo '  AR      drivers/gpu/drm/renesas/built-in.a';   trap 'rm -f drivers/gpu/drm/renesas/built-in.a; trap - HUP; kill -s HUP $$' HUP;  trap 'rm -f drivers/gpu/drm/renesas/built-in.a; trap - INT; kill -s INT $$' INT;  trap 'rm -f drivers/gpu/drm/renesas/built-in.a; trap - QUIT; kill -s QUIT $$' QUIT;  trap 'rm -f drivers/gpu/drm/renesas/built-in.a; trap - TERM; kill -s TERM $$' TERM;  trap 'rm -f drivers/gpu/drm/renesas/built-in.a; trap - PIPE; kill -s PIPE $$' PIPE; rm -f drivers/gpu/drm/renesas/built-in.a;  printf \"drivers/gpu/drm/renesas/%s \" rcar-du/built-in.a rz-du/built-in.a | xargs ar cDPrST drivers/gpu/drm/renesas/built-in.a; printf '%s\\n' 'savedcmd_drivers/gpu/drm/renesas/built-in.a := rm -f drivers/gpu/drm/renesas/built-in.a;  printf \"drivers/gpu/drm/renesas/%s \" rcar-du/built-in.a rz-du/built-in.a | xargs ar cDPrST drivers/gpu/drm/renesas/built-in.a' > drivers/gpu/drm/renesas/.built-in.a.cmd",
         ],
         maybe = [
             "rcar-du/built-in.a",
+            "rz-du/built-in.a",
             "drivers/gpu/drm/renesas/.built-in.a.cmd",
         ],
         thin = True,
     ))
     specs += kbuild_drivers_gpu_drm_renesas_rcar_du_ddb57914()
+    specs += kbuild_drivers_gpu_drm_renesas_rz_du_5c6f8940()
     return specs

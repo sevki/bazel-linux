@@ -5,10 +5,14 @@
 #ifndef __MAUSB_HPAL_H__
 #define __MAUSB_HPAL_H__
 
+#include <linux/highmem.h>
 #include <linux/miscdevice.h>
+#include <linux/mutex.h>
+#include <linux/overflow.h>
 #include <linux/scatterlist.h>
 #include <linux/suspend.h>
 #include <linux/usb.h>
+#include <linux/xarray.h>
 
 #include "ip_link.h"
 #include "mausb_address.h"
@@ -59,6 +63,7 @@ struct mss {
 	u8		  missed_heartbeats;
 
 	struct list_head  madev_list;
+	struct workqueue_struct *delete_workq;
 	atomic_t	  num_of_transitions_to_sleep;
 	struct list_head  available_ring_buffers;
 
@@ -77,6 +82,7 @@ struct mausb_device {
 	struct mausb_ip_ctx *bulk_channel;
 	struct mausb_ip_ctx *isoch_channel;
 	struct mausb_ip_ctx *channel_map[MAUSB_CHANNEL_MAP_LENGTH];
+	struct mutex	    channel_lock; /* Serialize channel teardown */
 
 	struct work_struct work;
 	struct work_struct socket_disconnect_work;
@@ -102,6 +108,9 @@ struct mausb_device {
 	struct list_head completion_events;
 	spinlock_t	 completion_events_lock; /* Lock completion events */
 
+	struct xarray	 recv_buf_xa;
+	u32		 recv_buf_next_id;
+
 	struct completion user_finished_event;
 	u16		  num_of_user_events;
 	u16		  num_of_completed_events;
@@ -115,11 +124,22 @@ struct mausb_device {
 	atomic_t	  unresponsive_client;
 
 	atomic_t	  num_of_usb_devices;
+	bool		  disconnecting; /* Protected by mhcd->lock */
 };
 
-struct mausb_urb_ctx *mausb_find_urb_in_tree(struct urb *urb);
-struct mausb_urb_ctx *mausb_unlink_and_delete_urb_from_tree(struct urb *urb,
-							    int status);
+struct mausb_urb_ctx;
+struct usb_hcd;
+
+struct mausb_urb_ctx *mausb_get_urb_ctx(struct mausb_device *dev,
+					struct urb *urb);
+void mausb_put_urb_ctx(struct mausb_urb_ctx *urb_ctx);
+void mausb_complete_urb_ctx(struct mausb_urb_ctx *urb_ctx,
+			    u32 actual_length, int status);
+int mausb_dequeue_urb_from_tree(struct usb_hcd *hcd, struct urb *urb,
+				int status,
+				struct mausb_urb_ctx **urb_ctx_out);
+struct mausb_urb_ctx *mausb_delete_urb_from_tree(struct mausb_device *dev,
+						 struct urb *urb);
 struct mausb_device *mausb_get_dev_from_addr_unsafe(u8 madev_addr);
 
 static inline u64 mausb_event_id(struct mausb_device *dev)
@@ -144,7 +164,6 @@ int mausb_data_req_enqueue_event(struct mausb_device *dev, u16 ep_handle,
 				 struct urb *request);
 int mausb_signal_event(struct mausb_device *dev, struct mausb_event *event,
 		       u64 event_id);
-int mausb_insert_urb_in_tree(struct urb *urb, bool link_urb_to_ep);
 
 static inline void mausb_insert_event(struct mausb_device *dev,
 				      struct mausb_completion *event)
@@ -168,12 +187,15 @@ static inline void mausb_remove_event(struct mausb_device *dev,
 
 void mausb_release_ma_dev_async(struct kref *kref);
 void mausb_on_madev_connected(struct mausb_device *dev);
-void mausb_complete_request(struct urb *urb, u32 actual_length, int status);
-void mausb_complete_urb(struct mausb_event *event);
+void mausb_complete_request(struct mausb_device *dev, struct urb *urb,
+			    u32 actual_length, int status);
+void mausb_complete_urb(struct mausb_device *dev, struct mausb_event *event);
 void mausb_reset_connection_timer(struct mausb_device *dev);
 void mausb_reset_heartbeat_cnt(void);
-void mausb_release_event_resources(struct mausb_event  *event);
-void mausb_initialize_mss(void);
+int mausb_register_recv_buf(struct mausb_device *dev, void *buf, u32 *id);
+void mausb_release_event_resources(struct mausb_device *dev,
+				   struct mausb_event *event);
+int mausb_initialize_mss(void);
 void mausb_deinitialize_mss(void);
 int mausb_register_power_state_listener(void);
 void mausb_unregister_power_state_listener(void);
@@ -260,11 +282,8 @@ struct mausb_data_iter {
 	u32  buffer_len;
 	u32  offset;
 
-	struct scatterlist	*sg;
-	struct sg_mapping_iter	sg_iter;
-	bool		sg_started;
-	unsigned int	num_sgs;
-	unsigned int	flags;
+	struct scatterlist *sg;
+	unsigned int	   num_sgs;
 };
 
 struct mausb_payload_chunk {
@@ -283,8 +302,7 @@ u32 mausb_data_iterator_write(struct mausb_data_iter *iterator, void *buffer,
 
 void mausb_init_data_iterator(struct mausb_data_iter *iterator,
 			      void *buffer, u32 buffer_len,
-			      struct scatterlist *sg, unsigned int num_sgs,
-			      bool direction);
+			      struct scatterlist *sg, unsigned int num_sgs);
 void mausb_reset_data_iterator(struct mausb_data_iter *iterator);
 void mausb_uninit_data_iterator(struct mausb_data_iter *iterator);
 void mausb_data_iterator_seek(struct mausb_data_iter *iterator, u32 seek_delta);
@@ -292,6 +310,8 @@ void mausb_data_iterator_seek(struct mausb_data_iter *iterator, u32 seek_delta);
 struct mausb_ring_buffer {
 	atomic_t mausb_ring_events;
 	atomic_t mausb_completed_user_events;
+	atomic_t vma_count;
+	struct kref refcount;
 
 	struct mausb_event *to_user_buffer;
 	int		head;
@@ -307,12 +327,14 @@ struct mausb_ring_buffer {
 };
 
 int mausb_ring_buffer_init(struct mausb_ring_buffer *ring);
+void mausb_get_ring_buffer(struct mausb_ring_buffer *ring);
+void mausb_put_ring_buffer(struct mausb_ring_buffer *ring);
 int mausb_ring_buffer_put(struct mausb_ring_buffer *ring,
 			  struct mausb_event *event);
 int mausb_ring_buffer_move_tail(struct mausb_ring_buffer *ring, u32 count);
-void mausb_ring_buffer_cleanup(struct mausb_ring_buffer *ring);
-void mausb_ring_buffer_destroy(struct mausb_ring_buffer *ring);
-void mausb_cleanup_ring_buffer_event(struct mausb_event *event);
+void mausb_ring_buffer_cleanup(struct mausb_device *dev);
+void mausb_cleanup_ring_buffer_event(struct mausb_device *dev,
+				     struct mausb_event *event);
 void mausb_disconect_event_unsafe(struct mausb_ring_buffer *ring,
 				  uint8_t madev_addr);
 
