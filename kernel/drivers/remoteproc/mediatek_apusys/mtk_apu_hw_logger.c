@@ -5,6 +5,7 @@
 
 #include <asm/div64.h>
 #include <asm/io.h>
+#include <linux/align.h>
 #include <linux/arm-smccc.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
@@ -16,6 +17,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/syscalls.h>
+#include <linux/wait.h>
 
 #include <linux/firmware/mediatek/mtk-apu.h>
 #include <linux/remoteproc/mtk_apu.h>
@@ -41,6 +43,8 @@ static const struct reg_field mtk_apu_log_w_reg_field = {
 	.lsb = 0,
 	.msb = 31,
 };
+
+static DECLARE_WAIT_QUEUE_HEAD(apusys_hwlog_wait);
 
 static void hw_logger_buf_invalidate(struct mtk_apu_hw_logger *hw_logger_data)
 {
@@ -396,25 +400,12 @@ static int __apu_logtop_copy_buf(unsigned int r_ofs, unsigned int w_ofs, unsigne
 
 	t_size = get_t_size();
 
-	/* check copy size */
-	if (w_ofs > r_ofs)
-		r_size = w_ofs - r_ofs;
-	else
-		r_size = t_size - r_ofs + w_ofs;
-
-	/* sanity check */
-	if (r_size >= t_size)
-		r_size = t_size;
-
-	ret = r_size;
-
-	spin_lock_irqsave(&hw_logger_data->spinlock, flags);
-	log_w_ofs = hw_logger_data->buf_track.__loc_log_w_ofs;
-	log_ov_flg = hw_logger_data->buf_track.__loc_log_ov_flg;
-	spin_unlock_irqrestore(&hw_logger_data->spinlock, flags);
-
-	if (w_ofs + HWLOG_LINE_MAX_LENS > t_size || r_ofs + HWLOG_LINE_MAX_LENS > t_size ||
-	    t_size == 0 || t_size > HWLOG_LOG_SIZE) {
+	if (t_size < HWLOG_LINE_MAX_LENS || t_size > HWLOG_LOG_SIZE ||
+	    !IS_ALIGNED(t_size, HWLOG_LINE_MAX_LENS) ||
+	    w_ofs > t_size - HWLOG_LINE_MAX_LENS ||
+	    r_ofs > t_size - HWLOG_LINE_MAX_LENS ||
+	    !IS_ALIGNED(w_ofs, HWLOG_LINE_MAX_LENS) ||
+	    !IS_ALIGNED(r_ofs, HWLOG_LINE_MAX_LENS)) {
 		if (!err_log)
 			dev_warn(hw_logger_data->dev, "w_ofs = 0x%x, r_ofs = 0x%x, t_size = 0x%x\n",
 				 w_ofs, r_ofs, t_size);
@@ -422,7 +413,13 @@ static int __apu_logtop_copy_buf(unsigned int r_ofs, unsigned int w_ofs, unsigne
 		return 0;
 	}
 
-	if (log_w_ofs + HWLOG_LINE_MAX_LENS > LOCAL_LOG_SIZE) {
+	spin_lock_irqsave(&hw_logger_data->spinlock, flags);
+	log_w_ofs = hw_logger_data->buf_track.__loc_log_w_ofs;
+	log_ov_flg = hw_logger_data->buf_track.__loc_log_ov_flg;
+	spin_unlock_irqrestore(&hw_logger_data->spinlock, flags);
+
+	if (log_w_ofs > LOCAL_LOG_SIZE - HWLOG_LINE_MAX_LENS ||
+	    !IS_ALIGNED(log_w_ofs, HWLOG_LINE_MAX_LENS)) {
 		if (!err_log)
 			dev_warn(hw_logger_data->dev, "log_w_ofs = 0x%x\n", log_w_ofs);
 		err_log = true;
@@ -434,6 +431,14 @@ static int __apu_logtop_copy_buf(unsigned int r_ofs, unsigned int w_ofs, unsigne
 			 w_ofs, r_ofs, t_size);
 		err_log = false;
 	}
+
+	/* check copy size */
+	if (w_ofs > r_ofs)
+		r_size = w_ofs - r_ofs;
+	else
+		r_size = t_size - r_ofs + w_ofs;
+
+	ret = r_size;
 
 	hw_logger_buf_invalidate(hw_logger_data);
 
@@ -501,12 +506,16 @@ static int apu_logtop_copy_buf(struct mtk_apu_hw_logger *hw_logger_data)
 
 	if (pwr_status == 0 || r_ptr == 0 || w_ptr == 0) {
 		ret = regmap_field_read(hw_logger_data->log_read_regmap_field, &r_ofs);
-		if (ret)
+		if (ret) {
 			dev_err(hw_logger_data->dev, "failed to read log r_ofs\n");
+			goto out;
+		}
 
 		ret = regmap_field_read(hw_logger_data->log_write_regmap_field, &w_ofs);
-		if (ret)
+		if (ret) {
 			dev_err(hw_logger_data->dev, "failed to read log w_ofs\n");
+			goto out;
+		}
 
 		dev_dbg(hw_logger_data->dev, "mbox w_ofs = 0x%x, r_ofs = 0x%x\n",
 			w_ofs, r_ofs);
@@ -563,7 +572,7 @@ static irqreturn_t apu_logtop_irq_handler(int irq, void *dev_id)
 		hw_logger_data->burst_intr_cnt = 0;
 	}
 
-	wake_up_all(&hw_logger_data->wq_data.apusys_hwlog_wait);
+	wake_up_all(&apusys_hwlog_wait);
 	dev_dbg(dev, "irq_time = %lld ns\n", ktime_get_ns() - irq_start_time);
 
 	return IRQ_HANDLED;
@@ -874,7 +883,7 @@ static unsigned int mtk_apu_hw_logger_seq_poll(struct file *file, poll_table *wa
 	/* flush the last hw buffer */
 	hw_logger_copy_buf(hw_logger_data);
 
-	poll_wait(file, &hw_logger_data->wq_data.apusys_hwlog_wait, wait);
+	poll_wait(file, &apusys_hwlog_wait, wait);
 
 	if (hw_logger_data->g_log.mobile_lock_mode.r_ptr != hw_logger_data->buf_track.__loc_log_w_ofs)
 		ret = POLLIN | POLLRDNORM;
@@ -962,6 +971,7 @@ DEFINE_SHOW_ATTRIBUTE(mtk_apu_hwlogger_clear);
 static void hw_logger_remove_debugfs(struct mtk_apu_hw_logger *hw_logger_data)
 {
 	debugfs_remove_recursive(hw_logger_data->log_root);
+	wake_up_all(&apusys_hwlog_wait);
 }
 
 static int hw_logger_create_debugfs(struct mtk_apu_hw_logger *hw_logger_data)
@@ -1045,8 +1055,6 @@ static int hw_logger_probe(struct platform_device *pdev)
 	mutex_init(&hw_logger_data->mutex);
 	spin_lock_init(&hw_logger_data->spinlock);
 	spin_lock_init(&hw_logger_data->smc_spinlock);
-
-	init_waitqueue_head(&hw_logger_data->wq_data.apusys_hwlog_wait);
 
 	hw_logger_data->apu_logtop = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR((void const *)hw_logger_data->apu_logtop)) {
@@ -1158,6 +1166,7 @@ static struct platform_driver hw_logger_driver = {
 	.shutdown = hw_logger_shutdown,
 	.driver = {
 		.name = HWLOG_DEV_NAME,
+		.suppress_bind_attrs = true,
 		.of_match_table = of_match_ptr(apusys_hw_logger_of_match),
 	}
 };
