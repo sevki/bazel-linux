@@ -24,6 +24,7 @@
 #include <drm/drm_of.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
+#include <drm/display/drm_dp_mst_helper.h>
 
 #include <drm/mediatek_drm.h>
 
@@ -46,7 +47,8 @@
  *
  * Like drm_atomic_helper_commit_tail_rpm(), but waits for flip_done instead of
  * vblanks. With CMDQ, flip_done is signaled from ddp_cmdq_cb() after GCE
- * execution completes. Waiting on it ensures:
+ * execution completes, or by the DRM core at the next vblank if the vblank
+ * count has not changed yet. Waiting on it ensures:
  * 1. Old framebuffers are retained until GCE finishes applying the new config.
  * 2. Blocking commits do not return early, preventing subsequent nonblocking
  *    commits from hitting -EBUSY in stall_checks().
@@ -54,6 +56,15 @@
 static void mtk_atomic_commit_tail(struct drm_atomic_state *state)
 {
 	struct drm_device *dev = state->dev;
+
+	/*
+	 * commit_work has waited for normal CRTC dependencies. MST payload slots
+	 * are shared by independent CRTCs, so wait for earlier MST commits too
+	 * and copy their committed slot assignments before programming streams.
+	 */
+#if IS_ENABLED(CONFIG_DRM_MEDIATEK_DP)
+	drm_dp_mst_atomic_wait_for_dependencies(state);
+#endif
 
 	drm_atomic_helper_commit_modeset_disables(dev, state);
 	drm_atomic_helper_commit_modeset_enables(dev, state);
@@ -67,6 +78,9 @@ static void mtk_atomic_commit_tail(struct drm_atomic_state *state)
 }
 
 static const struct drm_mode_config_helper_funcs mtk_drm_mode_config_helpers = {
+#if IS_ENABLED(CONFIG_DRM_MEDIATEK_DP)
+	.atomic_commit_setup = drm_dp_mst_atomic_setup_commit,
+#endif
 	.atomic_commit_tail = mtk_atomic_commit_tail,
 };
 
@@ -83,9 +97,34 @@ mtk_drm_mode_fb_create(struct drm_device *dev,
 	return drm_gem_fb_create(dev, file, cmd);
 }
 
+static int mtk_atomic_check(struct drm_device *dev,
+			    struct drm_atomic_state *state)
+{
+	int ret;
+
+	ret = drm_atomic_helper_check(dev, state);
+	if (ret)
+		return ret;
+
+	/*
+	 * Validate MST bandwidth once per commit, after every bridge has had a
+	 * chance to add its payload to the state. This also covers commits that
+	 * only disable a stream.
+	 */
+#if IS_ENABLED(CONFIG_DRM_MEDIATEK_DP)
+	ret = drm_dp_mst_atomic_check(state);
+	if (ret) {
+		drm_err(dev, "drm_dp_mst_atomic_check() failed: %d\n", ret);
+		return ret;
+	}
+#endif
+
+	return 0;
+}
+
 static const struct drm_mode_config_funcs mtk_drm_mode_config_funcs = {
 	.fb_create = mtk_drm_mode_fb_create,
-	.atomic_check = drm_atomic_helper_check,
+	.atomic_check = mtk_atomic_check,
 	.atomic_commit = drm_atomic_helper_commit,
 };
 

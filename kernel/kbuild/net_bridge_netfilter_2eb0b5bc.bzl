@@ -772,6 +772,7 @@ def kbuild_net_bridge_netfilter_2eb0b5bc():
             "include/net/sock.h",
             "include/net/sock_reuseport.h",
             "include/net/tcp.h",
+            "include/net/tcp_ao.h",
             "include/net/tcp_states.h",
             "include/net/timewait_sock.h",
             "include/net/xfrm.h",
